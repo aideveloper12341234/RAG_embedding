@@ -1,30 +1,12 @@
-from pathlib import Path
-from docx import Document
-
-source = Path(
-    "/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/"
-    "rttrading_operations_files/Gen Dispatch Documents/"
-    "Adapt2 Configuration & Remediation Job Aid.docx"
+%sql
+CREATE TABLE IF NOT EXISTS wholesale_gold_rag_dev.rag_solution.document_chunks_only_dev (
+    chunk_id STRING,
+    document_name STRING,
+    source_path STRING,
+    document_type STRING,
+    section STRING,
+    chunk_number INT,
+    content STRING,
+    metadata_json STRING
 )
-
-with source.open("rb") as file:
-    document = Document(file)
-
-parts = []
-
-for paragraph in document.paragraphs:
-    content = paragraph.text.strip()
-    if content:
-        parts.append(content)
-
-for table in document.tables:
-    for row in table.rows:
-        values = [cell.text.strip() for cell in row.cells]
-        if any(values):
-            parts.append(" | ".join(values))
-
-text = "\n".join(parts)
-if not text:
-    raise ValueError(f"No body or table text found in {source.name}")
-
-print(f"Extracted {len(text):,} characters from {source.name}")
+USING DELTA;
