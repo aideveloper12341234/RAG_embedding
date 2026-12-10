@@ -32,13 +32,14 @@ class EmbeddingRecords:
                                      for row in table.get('data', []))
                 if rendered and rendered not in '\n'.join(parts):
                     parts.append(rendered)
+            source = str(metadata.get('source_id') or metadata.get('source_uri') or metadata['document_name'])
             if not parts:
-                skipped.append({'ordinal': ordinal, 'reason': 'no searchable text', 'name': metadata['document_name']})
+                skipped.append({'ordinal': ordinal, 'reason': 'no searchable text',
+                                'name': metadata['document_name'], 'source_id': source, 'stage': 'preparation'})
                 continue
             title = str(chunk.get('section') or metadata['document_name'])
             text = title + '\n' + '\n'.join(parts)
             locator = {key: chunk[key] for key in ('pages', 'slide_number', 'sheet_name', 'row_number', 'images') if key in chunk}
-            source = str(metadata.get('source_id') or metadata.get('source_uri') or metadata['document_name'])
             source_id = RecordUtils.digest(namespace + '\n' + source)
             records.append({'id': RecordUtils.digest(f'{source_id}:{ordinal}:0'),
                             'source_id': source_id, 'title': title, 'content': text,

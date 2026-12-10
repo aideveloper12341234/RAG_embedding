@@ -1,0 +1,56 @@
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from zipfile import BadZipFile, ZipFile
+
+source = Path(
+    "/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/"
+    "rttrading_operations_files/Gen Dispatch Documents/"
+    "Adapt2 Configuration & Remediation Job Aid.docx"
+)
+
+soffice = shutil.which("soffice")
+if soffice is None:
+    raise RuntimeError("LibreOffice (soffice) is unavailable on this compute.")
+
+work_dir = Path(tempfile.mkdtemp(prefix="docx_to_pdf_", dir="/tmp"))
+local_docx = work_dir / "input.docx"
+shutil.copyfile(source, local_docx)
+
+try:
+    with ZipFile(local_docx) as docx:
+        docx.read("word/document.xml")
+except (BadZipFile, KeyError, RuntimeError) as exc:
+    raise RuntimeError(f"Cannot read the Word document: {source.name}") from exc
+
+try:
+    result = subprocess.run(
+        [
+            soffice,
+            f"-env:UserInstallation={(work_dir / 'profile').as_uri()}",
+            "--headless",
+            "--convert-to", "pdf:writer_pdf_Export",
+            "--outdir", str(work_dir),
+            str(local_docx),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+except subprocess.TimeoutExpired as exc:
+    raise RuntimeError("LibreOffice conversion timed out after 120 seconds.") from exc
+
+pdf_path = work_dir / "input.pdf"
+if result.returncode != 0 or not pdf_path.is_file():
+    raise RuntimeError(
+        f"LibreOffice failed to create a PDF (exit code {result.returncode}).\n"
+        f"stderr: {result.stderr.strip()}\n"
+        f"stdout: {result.stdout.strip()}"
+    )
+
+with pdf_path.open("rb") as pdf:
+    if pdf.read(5) != b"%PDF-":
+        raise RuntimeError(f"LibreOffice produced an invalid PDF header: {pdf_path}")
+
+print(f"PDF created: {pdf_path}")
