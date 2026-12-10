@@ -108,7 +108,9 @@ def powerpoint_sections(path):
 def pdf_sections(path):
     with fitz.open(stream=path.read_bytes(), filetype="pdf") as pdf:
         for number, page in enumerate(pdf, start=1):
-            yield f"Page {number}", page.get_text(sort=True), {"page": number}
+            text = page.get_text(sort=True)
+            # TODO: Add PDF image extraction and OCR for pages without embedded text.
+            yield f"Page {number}", text, {"page": number}
 
 
 EXTRACTORS = {
@@ -151,6 +153,9 @@ def build_records():
             raise RuntimeError(f"Could not extract {relative_path}") from exc
 
         if len(records) == first_record:
+            if suffix == ".pdf":
+                print(f"Skipped PDF with no extractable text: {relative_path} (OCR pending)")
+                continue
             raise ValueError(f"No extractable text in {relative_path}")
         document_counts[suffix] += 1
 
