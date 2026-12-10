@@ -10,3 +10,4 @@ CREATE TABLE IF NOT EXISTS wholesale_gold_rag_dev.rag_solution.document_chunks_o
     metadata_json STRING
 )
 USING DELTA;
+vv
