@@ -4,6 +4,12 @@ Save the Python block as `ingest_documents.py` and run it as a Databricks Python
 
 The extraction follows the project handoff: Excel uses cached values with first-row headers and row metadata, PowerPoint reads slide text and tables including grouped shapes, and Word uses the direct DOCX extraction that passed in the dev notebook. PDFs use their embedded text. Image-only content requires a separate OCR step. This implementation builds a full dev snapshot each run. A file processing failure stops the job before it replaces Gold. Run only one instance at a time.
 
+In a Databricks notebook, run this in a separate cell before the ingestion code:
+
+```python
+%pip install openpyxl python-docx python-pptx pymupdf
+```
+
 ```python
 from collections import Counter
 from hashlib import sha256
