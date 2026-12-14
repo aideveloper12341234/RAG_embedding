@@ -18,7 +18,7 @@ def main(argv=None):
     parser.add_argument('--authoritative', action='store_true', help='Input contains the complete current corpus, not only changes')
     parser.add_argument('--run-dir', default=os.getenv('INGESTION_RUN_DIR', os.getenv('CK27_RUN_DIR', '.state/runs')))
     parser.add_argument('--scheduled', action='store_true')
-    parser.add_argument('--extract', nargs='+', help='Extractor command writing {output} in the run directory')
+    parser.add_argument('--extract', nargs=argparse.REMAINDER, help='Extractor command writing {output} in the run directory; must be last')
     args = parser.parse_args(argv)
     from app.jobs.run_monitor import scheduled_slot
     now = datetime.now(timezone.utc)
