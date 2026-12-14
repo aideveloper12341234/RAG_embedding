@@ -1,15 +1,23 @@
-"""Run once, emit a durable JSON run record, and return a scheduler exit code."""
+"""Run ingestion once and append a readable run log."""
 import argparse
-import json
 import logging
 import os
 import subprocess
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from time import monotonic
 
 from app.document_processing.index_documents import IndexService
+
+
+def scheduled_slot(now):
+    start_time = time.fromisoformat(os.getenv('INGESTION_DAILY_TIME', '02:00'))
+    day = now.astimezone().date()
+    slot = datetime.combine(day, start_time).astimezone(timezone.utc)
+    if now < slot:
+        slot = datetime.combine(day - timedelta(days=1), start_time).astimezone(timezone.utc)
+    return slot
 
 
 def main(argv=None):
@@ -20,22 +28,14 @@ def main(argv=None):
     parser.add_argument('--scheduled', action='store_true')
     parser.add_argument('--extract', nargs=argparse.REMAINDER, help='Extractor command writing {output} in the run directory; must be last')
     args = parser.parse_args(argv)
-    from app.jobs.run_monitor import scheduled_slot
     now = datetime.now(timezone.utc)
     started = monotonic()
     run_id = uuid.uuid4().hex
     directory = Path(args.run_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f'{run_id}.json'
     record = {'run_id': run_id, 'started_at': now.isoformat(), 'status': 'running',
               'slot': scheduled_slot(now).isoformat() if args.scheduled else None}
 
-    def save():
-        temporary = path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(record, indent=2), encoding='utf-8')
-        temporary.replace(path)
-
-    save()
     stage = 'extraction' if args.extract else 'validation'
     try:
         chunks = args.chunks
@@ -57,19 +57,27 @@ def main(argv=None):
                       processed_documents=0 if hasattr(exc, 'skips') else None,
                       skips=getattr(exc, 'skips', None))
         code = 1
+    finally:
+        if args.extract:
+            output.unlink(missing_ok=True)
     record['finished_at'] = datetime.now(timezone.utc).isoformat()
     record['elapsed_seconds'] = round(monotonic() - started, 3)
     record['skipped_documents'] = (len({entry['source_id'] for entry in record['skips']})
                                    if record['skips'] is not None else None)
-    save()
-    print(json.dumps(record), flush=True)
-    if code and not args.scheduled:
-        alerts = directory / 'alerts'
-        alerts.mkdir(parents=True, exist_ok=True)
-        alert = {'slot': now.isoformat(), 'condition': 'failed', 'run_id': run_id,
-                 'created_at': record['finished_at']}
-        (alerts / f'manual-{run_id}.json').write_text(json.dumps(alert, indent=2), encoding='utf-8')
-        print(f'ALERT: ingestion failed (run: {run_id})', flush=True)
+    timestamp = now.astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
+    processed = record.get('processed_documents')
+    skipped = record.get('skipped_documents')
+    entry = (f"{timestamp} | {record['status'].upper()} | "
+             f"Processed: {processed if processed is not None else 'unavailable'} | "
+             f"Skipped: {skipped if skipped is not None else 'unavailable'} | "
+             f"Duration: {record['elapsed_seconds']}s")
+    if code:
+        entry += f"\nALERT: {record['failure_stage']} failed - {record['error']}"
+    for skip in record.get('skips') or []:
+        entry += f"\nSkipped {skip.get('name') or skip['source_id']} [{skip['source_id']}]: {skip['reason']}"
+    with (directory / 'ingestion.log.txt').open('a', encoding='utf-8') as log:
+        log.write(entry + '\n\n\n\n')
+    print(entry, flush=True)
     return code
 
 

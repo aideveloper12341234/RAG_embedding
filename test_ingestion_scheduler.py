@@ -18,9 +18,7 @@ def run_job(scheduled=False):
     if scheduled:
         command.insert(3, '--scheduled')
     result = subprocess.run(command, cwd=ROOT, check=False)
-    print('\nCK-19 run report:', flush=True)
-    report = subprocess.run([sys.executable, '-m', 'app.jobs.run_report'], cwd=ROOT, check=False)
-    return result.returncode or report.returncode
+    return result.returncode
 
 
 def main(argv=None):

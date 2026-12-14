@@ -1,10 +1,12 @@
 """Show the latest ingestion run and recorded alerts."""
 import argparse
+import json
 import os
 from pathlib import Path
 
 
-from app.jobs.run_monitor import read_records
+def read_records(directory):
+    return [json.loads(path.read_text(encoding='utf-8')) for path in directory.glob('*.json')]
 
 
 def main():
@@ -12,6 +14,10 @@ def main():
     parser.add_argument('--run-dir', default=os.getenv('INGESTION_RUN_DIR', os.getenv('CK27_RUN_DIR', '.state/runs')))
     args = parser.parse_args()
     directory = Path(args.run_dir)
+    log = directory / 'ingestion.log.txt'
+    if log.exists():
+        print(log.read_text(encoding='utf-8').rstrip())
+        return
     latest = max(read_records(directory), key=lambda run: run['started_at'], default=None)
     if latest:
         print(f"Latest run {latest['run_id']}: {latest['status']}")
