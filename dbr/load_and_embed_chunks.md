@@ -59,4 +59,36 @@ for number, chunk in enumerate(chunks, start=1):
 print(f"Finished. Created {len(embedded_chunks)} embeddings.")
 ```
 
-The embeddings remain in the notebook variable `embedded_chunks`.
+## Cell 3 — save to a Gold Delta table
+
+Run this after cells 1 and 2. It creates the table if needed and appends each full chunk and its embedding to an existing compatible table. Change the table name if your team provides one. Running it again adds duplicate rows.
+
+```python
+from pyspark.sql import SparkSession
+import json
+
+gold_table = "wholesale_gold_rag_dev.rag_solution.embedded_chunks_dev"
+
+if not embedded_chunks:
+    raise ValueError("No embeddings to save. Run cell 2 first.")
+
+rows = []
+for index, chunk in enumerate(embedded_chunks):
+    chunk_data = {key: value for key, value in chunk.items() if key != "embedding"}
+    rows.append((
+        index,
+        json.dumps(chunk_data, ensure_ascii=False),
+        [float(value) for value in chunk["embedding"]],
+    ))
+
+spark = SparkSession.builder.getOrCreate()
+df = spark.createDataFrame(
+    rows,
+    "chunk_number long, chunk_json string, embedding array<float>",
+)
+df.write.format("delta").mode("append").saveAsTable(gold_table)
+
+print(f"Saved {len(rows)} embedded chunks to {gold_table}")
+```
+
+This cell needs permission to create a table and working access to the Gold managed storage. `chunk_json` retains the original chunk text and metadata. A subsequent indexing step will need a stable unique ID and the text and filter metadata exposed as columns.
