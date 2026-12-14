@@ -1,5 +1,6 @@
 """Run ingestion once and append a readable run log."""
 import argparse
+import json
 import logging
 import os
 import subprocess
@@ -44,9 +45,22 @@ def main(argv=None):
             subprocess.run([part.replace('{output}', str(output)) for part in args.extract], check=True)
             chunks = str(output)
         stage = 'validation'
+        data = json.loads(Path(chunks).read_text(encoding='utf-8'))
+        chunk_list = data if isinstance(data, list) else data.get('chunks')
         result = IndexService().index(chunks, authoritative=args.authoritative)
+        record['processed_chunks'] = len(chunk_list) if isinstance(chunk_list, list) else None
         record['result'] = result
         record['processed_documents'] = result.get('processed_documents')
+        if record['processed_documents'] is None and isinstance(chunk_list, list):
+            sources = []
+            for chunk in chunk_list:
+                metadata = chunk.get('document_metadata', {}) if isinstance(chunk, dict) else {}
+                source = (metadata.get('source_id') or metadata.get('source_uri') or metadata.get('document_name')) if isinstance(metadata, dict) else None
+                if not isinstance(source, str) or not source.strip():
+                    break
+                sources.append(source)
+            else:
+                record['processed_documents'] = len(set(sources))
         record['skips'] = result.get('skips', [])
         record['status'] = 'succeeded'
         code = 0
@@ -65,10 +79,12 @@ def main(argv=None):
     record['skipped_documents'] = (len({entry['source_id'] for entry in record['skips']})
                                    if record['skips'] is not None else None)
     timestamp = now.astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
-    processed = record.get('processed_documents')
+    processed = record.get('processed_chunks')
+    documents = record.get('processed_documents')
     skipped = record.get('skipped_documents')
     entry = (f"{timestamp} | {record['status'].upper()} | "
-             f"Processed: {processed if processed is not None else 'unavailable'} | "
+             f"Documents processed: {documents if documents is not None else 'unavailable'} | "
+             f"Chunks processed: {processed if processed is not None else 'unavailable'} | "
              f"Skipped: {skipped if skipped is not None else 'unavailable'} | "
              f"Duration: {record['elapsed_seconds']}s")
     if code:
