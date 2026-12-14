@@ -65,6 +65,13 @@ def main(argv=None):
                                    if record['skips'] is not None else None)
     save()
     print(json.dumps(record), flush=True)
+    if code and not args.scheduled:
+        alerts = directory / 'alerts'
+        alerts.mkdir(parents=True, exist_ok=True)
+        alert = {'slot': now.isoformat(), 'condition': 'failed', 'run_id': run_id,
+                 'created_at': record['finished_at']}
+        (alerts / f'manual-{run_id}.json').write_text(json.dumps(alert, indent=2), encoding='utf-8')
+        print(f'ALERT: ingestion failed (run: {run_id})', flush=True)
     return code
 
 

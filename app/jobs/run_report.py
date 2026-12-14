@@ -1,4 +1,4 @@
-"""Show the latest ingestion run and recorded alert attempts."""
+"""Show the latest ingestion run and recorded alerts."""
 import argparse
 import os
 from pathlib import Path
@@ -29,8 +29,7 @@ def main():
     else:
         print('No ingestion runs recorded.')
     for alert in sorted(read_records(directory / 'alerts'), key=lambda item: item['slot']):
-        result = 'sent' if alert['sent'] else f"send failed ({alert['error']})"
-        print(f"Alert {alert['slot']} {alert['condition']} to {alert['recipient']}: {result}")
+        print(f"Alert {alert['slot']}: {alert['condition']} (run: {alert.get('run_id') or 'none'})")
 
 
 if __name__ == '__main__':

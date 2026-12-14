@@ -1,6 +1,7 @@
 """Schedule daily chunking and indexing, or run the same job once."""
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -12,21 +13,14 @@ ROOT = Path(__file__).resolve().parent
 
 
 def run_job():
-    for label, module in (
-        ('Chunking', 'app.document_processing.chunk'),
-        ('Embedding and indexing', 'app.storage.vector_store'),
-    ):
-        print(f'{datetime.now().isoformat(timespec="seconds")} {label} started', flush=True)
-        try:
-            result = subprocess.run([sys.executable, '-m', module], cwd=ROOT, check=False)
-        except OSError as exc:
-            print(f'{label} could not start: {exc}', file=sys.stderr, flush=True)
-            return 1
-        if result.returncode:
-            print(f'{label} failed with exit code {result.returncode}', file=sys.stderr, flush=True)
-            return result.returncode if result.returncode > 0 else 1
-        print(f'{datetime.now().isoformat(timespec="seconds")} {label} completed', flush=True)
-    return 0
+    command = [sys.executable, '-m', 'app.jobs.daily_index', '--authoritative',
+               '--extract', sys.executable, '-m', 'app.jobs.chunk_adapter', '{output}']
+    if os.environ.get('CK19_SCHEDULED_RUN') == '1':
+        command.insert(3, '--scheduled')
+    result = subprocess.run(command, cwd=ROOT, check=False)
+    print('\nCK-19 run report:', flush=True)
+    report = subprocess.run([sys.executable, '-m', 'app.jobs.run_report'], cwd=ROOT, check=False)
+    return result.returncode or report.returncode
 
 
 def main(argv=None):
@@ -41,6 +35,8 @@ def main(argv=None):
     if args.once:
         return run_job()
 
+    os.environ['CK19_DAILY_TIME'] = args.time
+    os.environ['CK19_SCHEDULED_RUN'] = '1'
     while True:
         now = datetime.now()
         next_run = datetime.combine(now.date(), scheduled)
