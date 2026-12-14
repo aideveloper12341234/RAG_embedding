@@ -11,6 +11,7 @@ from time import monotonic
 
 from app.document_processing.index_documents import IndexService
 
+ALERT_PERSON = 'DeAngelo Smith'
 
 def scheduled_slot(now):
     start_time = time.fromisoformat(os.getenv('INGESTION_DAILY_TIME', '02:00'))
@@ -88,7 +89,7 @@ def main(argv=None):
              f"Skipped: {skipped if skipped is not None else 'unavailable'} | "
              f"Duration: {record['elapsed_seconds']}s")
     if code:
-        entry += f"\nALERT: {record['failure_stage']} failed - {record['error']}"
+        entry += f"\nALERT for {ALERT_PERSON}: {record['failure_stage']} failed - {record['error']}"
     for skip in record.get('skips') or []:
         entry += f"\nSkipped {skip.get('name') or skip['source_id']} [{skip['source_id']}]: {skip['reason']}"
     with (directory / 'ingestion.log.txt').open('a', encoding='utf-8') as log:
