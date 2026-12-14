@@ -5,11 +5,10 @@ import os
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
-from dotenv import load_dotenv
 
 
 def slot_on(day):
-    scheduled = time.fromisoformat(os.getenv('CK19_DAILY_TIME', '02:00'))
+    scheduled = time.fromisoformat(os.getenv('INGESTION_DAILY_TIME', os.getenv('CK19_DAILY_TIME', '02:00')))
     return datetime.combine(day, scheduled).astimezone(timezone.utc)
 
 
@@ -57,14 +56,22 @@ def check(directory, now, first_day, grace, timeout):
 
 
 def main():
-    load_dotenv(override=False)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run-dir', default=os.getenv('CK27_RUN_DIR', '.state/runs'))
+    parser.add_argument('--run-dir', default=os.getenv('INGESTION_RUN_DIR', os.getenv('CK27_RUN_DIR', '.state/runs')))
     args = parser.parse_args()
-    return check(Path(args.run_dir), datetime.now(timezone.utc),
-                 date.fromisoformat(os.environ['CK19_FIRST_DAY']),
-                 timedelta(minutes=int(os.getenv('CK19_START_GRACE_MINUTES', '10'))),
-                 timedelta(minutes=int(os.getenv('CK19_RUNTIME_MINUTES', '60'))))
+    directory = Path(args.run_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    start_file = directory / 'monitor-start-date.txt'
+    configured = os.getenv('INGESTION_FIRST_DAY') or os.getenv('CK19_FIRST_DAY')
+    if configured:
+        first_day = date.fromisoformat(configured)
+    else:
+        if not start_file.exists():
+            start_file.write_text(date.today().isoformat(), encoding='utf-8')
+        first_day = date.fromisoformat(start_file.read_text(encoding='utf-8').strip())
+    return check(directory, datetime.now(timezone.utc), first_day,
+                 timedelta(minutes=int(os.getenv('INGESTION_START_GRACE_MINUTES', os.getenv('CK19_START_GRACE_MINUTES', '10')))),
+                 timedelta(minutes=int(os.getenv('INGESTION_RUNTIME_MINUTES', os.getenv('CK19_RUNTIME_MINUTES', '60')))))
 
 
 if __name__ == '__main__':

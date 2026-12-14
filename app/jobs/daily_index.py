@@ -9,16 +9,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
 
-from dotenv import load_dotenv
 from app.document_processing.index_documents import IndexService
 
 
 def main(argv=None):
-    load_dotenv(override=False)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--chunks', default=os.getenv('CK27_CHUNKS_PATH', 'app/document_processing/output/chunks.json'))
     parser.add_argument('--authoritative', action='store_true', help='Input contains the complete current corpus, not only changes')
-    parser.add_argument('--run-dir', default=os.getenv('CK27_RUN_DIR', '.state/runs'))
+    parser.add_argument('--run-dir', default=os.getenv('INGESTION_RUN_DIR', os.getenv('CK27_RUN_DIR', '.state/runs')))
     parser.add_argument('--scheduled', action='store_true')
     parser.add_argument('--extract', nargs='+', help='Extractor command writing {output} in the run directory')
     args = parser.parse_args(argv)

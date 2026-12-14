@@ -12,10 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
-def run_job():
+def run_job(scheduled=False):
     command = [sys.executable, '-m', 'app.jobs.daily_index', '--authoritative',
                '--extract', sys.executable, '-m', 'app.jobs.chunk_adapter', '{output}']
-    if os.environ.get('CK19_SCHEDULED_RUN') == '1':
+    if scheduled:
         command.insert(3, '--scheduled')
     result = subprocess.run(command, cwd=ROOT, check=False)
     print('\nCK-19 run report:', flush=True)
@@ -35,8 +35,7 @@ def main(argv=None):
     if args.once:
         return run_job()
 
-    os.environ['CK19_DAILY_TIME'] = args.time
-    os.environ['CK19_SCHEDULED_RUN'] = '1'
+    os.environ['INGESTION_DAILY_TIME'] = args.time
     while True:
         now = datetime.now()
         next_run = datetime.combine(now.date(), scheduled)
@@ -45,7 +44,7 @@ def main(argv=None):
         print(f'Next run: {next_run.isoformat(sep=" ", timespec="minutes")} (local time)', flush=True)
         while datetime.now() < next_run:
             time.sleep(min(60, max(0, (next_run - datetime.now()).total_seconds())))
-        run_job()
+        run_job(scheduled=True)
 
 
 if __name__ == '__main__':

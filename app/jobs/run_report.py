@@ -3,15 +3,13 @@ import argparse
 import os
 from pathlib import Path
 
-from dotenv import load_dotenv
 
 from app.jobs.run_monitor import read_records
 
 
 def main():
-    load_dotenv(override=False)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run-dir', default=os.getenv('CK27_RUN_DIR', '.state/runs'))
+    parser.add_argument('--run-dir', default=os.getenv('INGESTION_RUN_DIR', os.getenv('CK27_RUN_DIR', '.state/runs')))
     args = parser.parse_args()
     directory = Path(args.run_dir)
     latest = max(read_records(directory), key=lambda run: run['started_at'], default=None)
