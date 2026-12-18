@@ -121,3 +121,71 @@ print(f"Empty or missing content: {len(empty_chunks)}")
 for number, chunk in empty_chunks:
     print(f"\nChunk {number}: {chunk}")
 ```
+
+## Cell 5 — summarize chunks with empty content
+
+This standalone cell counts chunks with empty `content` by table/image category and source document type. The counts are chunks, not documents.
+
+```python
+import json
+from collections import Counter
+from pathlib import PurePosixPath
+from databricks.sdk import WorkspaceClient
+
+path = (
+    "/Volumes/wholesale_gold_rag_dev/rag_solution/"
+    "chunk_data/output/chunks.json"
+)
+
+response = WorkspaceClient().files.download(path)
+data = json.loads(response.contents.read().decode("utf-8"))
+chunks = data["chunks"]
+
+categories = Counter()
+document_types = Counter()
+
+for chunk in chunks:
+    content = chunk.get("content")
+    if isinstance(content, list):
+        content = "\n".join(str(part) for part in content if part is not None)
+
+    if isinstance(content, str) and content.strip():
+        continue
+
+    has_tables = bool(chunk.get("tables"))
+    has_images = bool(chunk.get("images"))
+
+    if has_tables and has_images:
+        categories["Tables and images"] += 1
+    elif has_tables:
+        categories["Tables only"] += 1
+    elif has_images:
+        categories["Images only"] += 1
+    else:
+        categories["Neither tables nor images"] += 1
+
+    metadata = chunk.get("document_metadata") or {}
+    filename = metadata.get("document_name") or metadata.get("file_location") or ""
+    extension = PurePosixPath(str(filename)).suffix.lower()
+
+    type_name = {
+        ".pdf": "PDF",
+        ".xlsx": "Excel workbook",
+        ".xlsm": "Excel workbook",
+        ".docx": "Word",
+        ".pptx": "PowerPoint",
+    }.get(extension, extension or "Unknown")
+
+    document_types[type_name] += 1
+
+print(f"Total chunks: {len(chunks)}")
+print(f"Chunks with empty content: {sum(categories.values())}")
+
+print("\nEmpty content by category:")
+for name in ("Tables only", "Images only", "Tables and images", "Neither tables nor images"):
+    print(f"  {name}: {categories[name]}")
+
+print("\nEmpty content by source document type:")
+for name, count in sorted(document_types.items()):
+    print(f"  {name}: {count}")
+```
