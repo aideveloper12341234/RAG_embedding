@@ -92,3 +92,32 @@ print(f"Saved {len(rows)} embedded chunks to {gold_table}")
 ```
 
 This cell needs permission to create a table and working access to the Gold managed storage. `chunk_json` retains the original chunk text and metadata. A subsequent indexing step will need a stable unique ID and the text and filter metadata exposed as columns.
+
+## Cell 4 — inspect chunks with empty content
+
+This standalone cell loads the sample again and prints each chunk whose `content` is missing or empty. The displayed chunk number is its position in the JSON file, starting at 1.
+
+```python
+import json
+from databricks.sdk import WorkspaceClient
+
+path = "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output/chunks.json"
+
+response = WorkspaceClient().files.download(path)
+data = json.loads(response.contents.read().decode("utf-8"))
+chunks = data["chunks"]
+
+empty_chunks = []
+for number, chunk in enumerate(chunks, start=1):
+    content = chunk.get("content")
+    if isinstance(content, list):
+        content = "\n".join(str(part) for part in content if part is not None)
+    if not isinstance(content, str) or not content.strip():
+        empty_chunks.append((number, chunk))
+
+print(f"Total chunks: {len(chunks)}")
+print(f"Empty or missing content: {len(empty_chunks)}")
+
+for number, chunk in empty_chunks:
+    print(f"\nChunk {number}: {chunk}")
+```
