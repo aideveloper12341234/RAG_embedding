@@ -2,7 +2,9 @@
 
 **One manual run; one validated vector per emitted chunk.** Copy the single Python block below into one Databricks notebook cell. There are no separate project modules to create or import. Install approved versions of pymupdf, openpyxl, python-pptx, python-docx, and databricks-sdk in the notebook environment beforehand. No scheduler, retrieval, BM25, generation, deployment, or modification to the original notebook.
 
-Set RUN_OFFLINE_CHECKS to True to test the chunk and embedding contract without credentials or network calls. Set RUN to True only after confirming access, limits, pricing and new scratch destinations; never point the example at the old output table. Enable ALLOW_MANAGED_OCR separately only after approving managed OCR for the source documents.
+**Shift+Enter runs the pipeline.** It invokes the Databricks embedding endpoint, sends images or scanned pages that need OCR to workspace-managed parsing, and writes new scratch JSON and Delta outputs. Confirm workspace approval, parser availability, and usage costs first. Check INPUT, JSON_OUT, and TABLE_OUT before running; use new scratch outputs, never the original table. Set ALLOW_MANAGED_OCR=False if your workspace has not approved it; inputs that require OCR will then stop the run rather than silently lose content.
+
+For an offline check instead, set RUN=False and RUN_OFFLINE_CHECKS=True.
 
 ## Single Python cell
 
@@ -296,11 +298,12 @@ class DatabricksIO:
 INPUT="/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents"
 JSON_OUT="/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/pilot_001/chunks.json"
 TABLE_OUT="wholesale_gold_rag_dev.rag_solution.scratch_embedded_chunks_pilot_001"
-RUN=False
+RUN=True
 RUN_OFFLINE_CHECKS=False
-ALLOW_MANAGED_OCR=False
+ALLOW_MANAGED_OCR=True
 
 def run_notebook(spark):
+    print(f"Starting document-to-embedding pipeline. Scratch table: {TABLE_OUT}", flush=True)
     from databricks.sdk import WorkspaceClient
 
     io=DatabricksIO(WorkspaceClient(),spark,"databricks-bge-large-en")
