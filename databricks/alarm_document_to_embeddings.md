@@ -30,6 +30,7 @@ class Chunk:
     images: list = field(default_factory=list)
     metadata: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
+    unreadable_image_refs: list = field(default_factory=list, repr=False)
 
     def add(self, value):
         value = words(value)
@@ -72,8 +73,18 @@ class Pipeline:
             extracted = list(self.readers[suffix](name, blob))
             if not extracted:
                 raise ValueError(f"No chunks from {name}")
-            chunks.extend(c.wire() for c in extracted)
-            counts[name] += len(extracted)
+            emitted = []
+            for c in extracted:
+                if c.unreadable_image_refs and not any(words(x) for x in c.content):
+                    print(f"WARNING: Excluded chunk with no searchable text: {c.name} / "
+                          f"{c.section} / pages {c.pages or 'n/a'}. See image warnings above.", flush=True)
+                    continue
+                emitted.append(c.wire())
+            if not emitted:
+                raise ValueError(f"No searchable chunks from {name}; review the reported OCR regions "
+                                 "before rerunning. No embeddings were requested.")
+            chunks.extend(emitted)
+            counts[name] += len(emitted)
         if not chunks:
             raise ValueError("No documents or chunks")
         rows, dimension = [], None
@@ -96,10 +107,16 @@ class Pipeline:
 # --- Document readers ---
 def image_text(chunk, ref, blob, recognize):
     chunk.images.append(ref)
-    text = words(recognize(blob))
-    if not text:
-        raise ValueError(f"Image needs review; no readable text: {ref}")
-    chunk.add(text)
+    try:
+        text = words(recognize(blob))
+    except Exception as exc:
+        raise RuntimeError(f"OCR failed for {chunk.name} / {ref}: {exc}") from exc
+    if text:
+        chunk.add(text)
+    else:
+        chunk.unreadable_image_refs.append(ref)
+        print(f"WARNING: OCR returned no readable text for {chunk.name} / {ref}. "
+              "Review the original region if it contains important information.", flush=True)
 
 def pdf_reader(recognize):
     def read(name, blob):
@@ -335,11 +352,52 @@ def contract_checks():
     c=Chunk("scan.pdf","scan"); image_text(c,"p1",b"img",lambda b:"Pump 9")
     assert c.wire()["content"]==["Pump 9"] and c.images==["p1"]
     for action in [lambda:Chunk("x","blank").wire(),
-                   lambda:image_text(c,"p2",b"",lambda b:" "),
                    lambda:Pipeline({".pdf":fixture},lambda t:[]).run([("bad.pdf",b"")])]:
         try: action()
         except (RuntimeError,ValueError): pass
         else: raise AssertionError("Failure was not surfaced")
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    def image_fixture(name, blob):
+        blank = Chunk(name, "Visual-only", pages=[1])
+        image_text(blank, f"{name}#page=1&bbox=(1,2,3,4)", b"img", lambda b:" ")
+        yield blank
+        if blob == b"mixed":
+            mixed = Chunk(name, "Mixed", pages=[7])
+            mixed.add("Operator notes")
+            image_text(mixed, f"{name}#page=7&bbox=(1,2,3,4)", b"img", lambda b:" ")
+            yield mixed
+
+    seen = []
+    def embedding_probe(text):
+        seen.append(text)
+        return [0.5]
+
+    image_pipeline = Pipeline({".pdf":image_fixture}, embedding_probe)
+    log = StringIO()
+    with redirect_stdout(log):
+        payload, rows, counts = image_pipeline.run([("mix.pdf",b"mixed")])
+        try:
+            image_pipeline.run([("scan.pdf",b"visual-only")])
+        except ValueError as exc:
+            assert "No searchable chunks from scan.pdf" in str(exc)
+        else:
+            raise AssertionError("A wholly unreadable source must block publication")
+    assert seen == ["Operator notes"] and len(payload["chunks"]) == len(rows) == 1
+    assert counts == {"mix.pdf":1}
+    assert payload["chunks"][0]["images"] == ["mix.pdf#page=7&bbox=(1,2,3,4)"]
+    assert "#page=7&bbox=" in log.getvalue() and "Excluded chunk" in log.getvalue()
+
+    def failed_ocr(blob):
+        raise ValueError("endpoint unavailable")
+    try:
+        image_text(Chunk("scan.pdf","Scan"),"page 7",b"img",failed_ocr)
+    except RuntimeError as exc:
+        assert "OCR failed" in str(exc) and "page 7" in str(exc)
+        assert isinstance(exc.__cause__, ValueError)
+    else:
+        raise AssertionError("An OCR error must not be treated as blank text")
     print("Contract checks passed")
 
 if RUN_OFFLINE_CHECKS:
@@ -350,7 +408,7 @@ if RUN:
 
 ## Implementation notes
 
-One model for all formats. Content is always a list of real text fragments; structured fields remain separate. Source headings, row coordinates and image filenames alone are not substitutes for searchable content. Missing OCR for a substantive image is an error by default, not a silently skipped vector. Review non-text images manually rather than invent descriptions.
+One model for all formats. Content is always a list of real text fragments; structured fields remain separate. Source headings, row coordinates and image filenames alone are not substitutes for searchable content. Successful OCR that returns no text logs the source region and preserves its image reference when the chunk has searchable text. A real OCR failure still stops the run. Review non-text images manually rather than invent descriptions.
 
 No intermediate source files are overwritten. PDFs group numbered top-level sections; an unheaded preamble is retained, not silently dropped. Scans and embedded images use the OCR callback. The image reference addresses the source and page/slide/part rather than a collision-prone extracted filename. Raw input remains the authoritative image store. Adjust a downstream image viewer if it expects physical extracted-image paths.
 
@@ -360,6 +418,6 @@ Requires permission to read a Unity Catalog volume, invoke the BGE endpoint and,
 
 ## Pilot acceptance / boundaries
 - Compare the source manifest, sample JSON fields, actual pages, sheets and slide order against the reference. Input folder is recursively inventoried; unsupported types halt instead of being silently ignored. Use a clean fixture volume, without temporary Office files or generated artifacts.
-- Same output envelope, original typed Delta columns, endpoint and retrieval-ready semantics, not a promise of identical chunk boundaries. Direct DOCX processing does not reproduce Word-to-PDF pagination or floating text boxes; PPT notes/SmartArt/chart rendering and Excel drawing objects are not covered. PDF layout/reading order and repeated headers require fixture checks. Add format-specific source metadata if your workspace depends on custom metadata extraction; preserving a document's ID/revision requires the original extractor, not guessing. Empty visual-only sections block the run; do not count them as successfully indexed.
+- Same output envelope, original typed Delta columns, endpoint and retrieval-ready semantics, not a promise of identical chunk boundaries. Direct DOCX processing does not reproduce Word-to-PDF pagination or floating text boxes; PPT notes/SmartArt/chart rendering and Excel drawing objects are not covered. PDF layout/reading order and repeated headers require fixture checks. Add format-specific source metadata if your workspace depends on custom metadata extraction; preserving a document's ID/revision requires the original extractor, not guessing. Skip and report visual-only sections with no searchable text after successful OCR. If a source has no searchable chunks left, stop before requesting embeddings or writing outputs.
 - Test one native PDF table, mixed paragraph/table page, scanned page, labeled image, Word doc, Excel sheet and slide deck. Verify an actual value/label appears in chunk content before approving model calls. Verify long content stays within the endpoint token limit using its tokenizer before production; do not silently truncate long chunks. This reference-sized driver implementation is not for unbounded datasets.
 - JSON and Delta are two separate stores, not a distributed transaction. Only treat the run as complete after both readback checks pass. If Delta fails after JSON upload, that scratch JSON is an incomplete run; do not promote it. Reusing a run name refuses overwrite; a fresh run name produces a separate snapshot, not duplicates in an existing table. No automatic promotion, retries, or production writes.
