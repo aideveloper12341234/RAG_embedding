@@ -1,0 +1,362 @@
+# Document loading to embeddings | Databricks development notebook
+
+**One manual run; one validated vector per emitted chunk.** Copy the single Python block below into one Databricks notebook cell. There are no separate project modules to create or import. Install approved versions of pymupdf, openpyxl, python-pptx, python-docx, and databricks-sdk in the notebook environment beforehand. No scheduler, retrieval, BM25, generation, deployment, or modification to the original notebook.
+
+Set RUN_OFFLINE_CHECKS to True to test the chunk and embedding contract without credentials or network calls. Set RUN to True only after confirming access, limits, pricing and new scratch destinations; never point the example at the old output table. Enable ALLOW_MANAGED_OCR separately only after approving managed OCR for the source documents.
+
+## Single Python cell
+
+```python
+# --- Chunk model and pipeline ---
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from io import BytesIO
+from collections import Counter
+import json, math, re, hashlib, posixpath
+from typing import Callable, Iterable, Protocol
+
+def words(x):
+    return "" if x is None else str(x).strip()
+
+@dataclass
+class Chunk:
+    name: str
+    section: str
+    pages: list = field(default_factory=list)
+    content: list = field(default_factory=list)
+    tables: list = field(default_factory=list)
+    images: list = field(default_factory=list)
+    metadata: dict = field(default_factory=dict)
+    extra: dict = field(default_factory=dict)
+
+    def add(self, value):
+        value = words(value)
+        if value:
+            self.content.append(value)
+
+    def table(self, rows, **attributes):
+        rows = [list(row) for row in rows]
+        self.tables.append(dict(data=rows, **attributes))
+        if not rows:
+            return
+        # Preserve even single-row/headerless tables; don't assume every first row is a header.
+        header = [words(v) for v in rows[0]]
+        self.add(" | ".join(x for x in header if x))
+        for row in rows[1:]:
+            self.add(" | ".join(
+                f"{header[i] if i < len(header) and header[i] else 'Column '+str(i+1)}: {words(v)}"
+                for i, v in enumerate(row) if words(v)))
+
+    def wire(self):
+        if not self.content or not any(words(x) for x in self.content):
+            raise ValueError(f"No searchable text: {self.name} / {self.section} / {self.pages}")
+        return dict(section=self.section, pages=self.pages, content=self.content,
+                    tables=self.tables, images=self.images,
+                    document_metadata={**self.metadata, "document_name": self.name}, **self.extra)
+
+class Reader(Protocol):
+    def __call__(self, name: str, blob: bytes) -> Iterable[Chunk]: ...
+
+class Pipeline:
+    def __init__(self, readers, embed):
+        self.readers, self.embed = readers, embed
+
+    def run(self, sources):
+        chunks, counts = [], Counter()
+        for name, blob in sources:
+            suffix = PurePosixPath(name).suffix.lower()
+            if suffix not in self.readers:
+                raise ValueError(f"Unsupported source: {name}")
+            extracted = list(self.readers[suffix](name, blob))
+            if not extracted:
+                raise ValueError(f"No chunks from {name}")
+            chunks.extend(c.wire() for c in extracted)
+            counts[name] += len(extracted)
+        if not chunks:
+            raise ValueError("No documents or chunks")
+        rows, dimension = [], None
+        for i, c in enumerate(chunks):
+            text = "\n".join(c["content"])
+            try:
+                vec = [float(x) for x in self.embed(text)]
+                if not vec or not all(math.isfinite(x) and abs(x) <= 3.4028234e38 for x in vec):
+                    raise ValueError("Empty/invalid float32 vector")
+                if not any(vec) or (dimension is not None and len(vec) != dimension):
+                    raise ValueError("Zero vector or inconsistent dimension")
+                dimension = len(vec)
+            except Exception as exc:
+                raise RuntimeError(f"Embedding failed: chunk {i}, {c['document_metadata']['document_name']}") from exc
+            rows.append((i, json.dumps(c, ensure_ascii=False), vec))
+        if len(chunks) != len(rows):
+            raise RuntimeError("Count mismatch; refusing publication")
+        return {"chunks": chunks}, rows, dict(counts)
+
+# --- Document readers ---
+def image_text(chunk, ref, blob, recognize):
+    chunk.images.append(ref)
+    text = words(recognize(blob))
+    if not text:
+        raise ValueError(f"Image needs review; no readable text: {ref}")
+    chunk.add(text)
+
+def pdf_reader(recognize):
+    def read(name, blob):
+        import pymupdf as fitz
+        with fitz.open(stream=blob, filetype="pdf") as doc:
+            current = Chunk(name, "Preamble", metadata={"document_type": "pdf"})
+            for p, page in enumerate(doc, 1):
+                events = []
+                tables = list(page.find_tables().tables)
+                for t in tables:
+                    events.append((t.bbox[1], t.bbox[0], "table", (t.extract(), list(t.bbox))))
+                for x0,y0,x1,y1,text,*tail in page.get_text("blocks"):
+                    if tail and tail[-1] != 0: continue
+                    if any(fitz.Rect(t.bbox).contains(fitz.Rect(x0,y0,x1,y1)) for t in tables): continue
+                    events.append((y0,x0,"text",text))
+                for info in page.get_image_info(xrefs=True):
+                    rect = fitz.Rect(info["bbox"])
+                    if rect.y1 < page.rect.height * .12: continue  # existing header-logo convention
+                    events.append((rect.y0,rect.x0,"image",rect))
+                if not events:
+                    events.append((0,0,"image",page.rect))  # vector-only or scanned page; review blank results
+                for _,__,kind,payload in sorted(events, key=lambda e:e[:2]):
+                    if kind == "text":
+                        for line in payload.splitlines():
+                            if re.match(r"^\d+\s+\S", line.strip()):
+                                if current.content or current.images or current.tables: yield current
+                                current = Chunk(name,line.strip(),metadata={"document_type":"pdf"})
+                            if words(line):
+                                if p not in current.pages: current.pages.append(p)
+                                current.add(line)
+                    else:
+                        if p not in current.pages: current.pages.append(p)
+                        if kind == "table": current.table(payload[0], bbox=payload[1])
+                        else:
+                            ref = f"{name}#page={p}&bbox={tuple(payload)}"
+                            image_text(current,ref,page.get_pixmap(clip=payload,dpi=200).tobytes("png"),recognize)
+            if current.pages or current.content: yield current
+    return read
+
+def excel_reader(name, blob):
+    from openpyxl import load_workbook
+    wb = load_workbook(BytesIO(blob),read_only=True,data_only=True)
+    primary = {"name of alarm":"alarm_name","alarm text/description":"description","condition logic":"condition_logic"}
+    try:
+        for sh in wb.worksheets:
+            it = iter(sh.values)
+            headers = list(next(it, ()))
+            for number,row in enumerate(it,2):
+                pairs = [{"header":words(headers[i]) if i<len(headers) and words(headers[i]) else f"Column {i+1}",
+                          "value":words(v)} for i,v in enumerate(row) if words(v)]
+                if not pairs: continue
+                c=Chunk(name,f"{sh.title} - Row {number}",extra=dict(sheet_name=sh.title,row_number=number,cells=pairs))
+                c.add(f"Sheet: {sh.title}"); c.add(f"Row: {number}")
+                for pair in pairs:
+                    h,v=pair["header"],pair["value"]
+                    c.add(f"{h}: {v}")
+                    if h.casefold() in primary: c.extra[primary[h.casefold()]]=v
+                yield c
+    finally: wb.close()
+
+def ppt_reader(recognize):
+    def walk(shapes):
+        from pptx.enum.shapes import MSO_SHAPE_TYPE as T
+        for s in shapes:
+            if s.shape_type == T.GROUP: yield from walk(s.shapes)
+            else: yield s
+    def read(name, blob):
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE as T
+        for n,slide in enumerate(Presentation(BytesIO(blob)).slides,1):
+            title = slide.shapes.title
+            c=Chunk(name,(title.text if title is not None else "") or f"Slide {n}",
+                    metadata={"document_type":"pptx"},extra={"slide_number":n})
+            for s in walk(slide.shapes):
+                if s.has_text_frame: c.add(s.text)
+                if s.has_table: c.table([[x.text for x in row.cells] for row in s.table.rows])
+                if s.shape_type == T.PICTURE:
+                    image_text(c,f"{name}#slide={n}&shape={s.shape_id}",s.image.blob,recognize)
+            yield c
+    return read
+
+def word_reader(recognize):
+    # Direct DOCX conversion; avoids requiring Word/COM on serverless Linux.
+    def read(name, blob):
+        from docx import Document
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+        from docx.oxml.ns import qn
+        doc = Document(BytesIO(blob))
+        c = Chunk(name,"Document",metadata={"document_type":"docx"})
+        for element in doc.element.body:
+            if element.tag == qn("w:p"):
+                p = Paragraph(element,doc)
+                if p.style and p.style.name=="Heading 1" and words(p.text):
+                    if c.content or c.images or c.tables: yield c
+                    c=Chunk(name,p.text,metadata={"document_type":"docx"})
+                c.add(p.text)
+            elif element.tag == qn("w:tbl"):
+                c.table([[cell.text for cell in row.cells] for row in Table(element,doc).rows])
+            for img in element.iter(qn("a:blip")):
+                rid=img.get(qn("r:embed"))
+                if not rid: raise ValueError(f"Linked image in {name}: manual review required")
+                part=doc.part.related_parts[rid]
+                image_text(c,f"{name}#{part.partname}",part.blob,recognize)
+        if c.content or c.images or c.tables: yield c
+    return read
+
+# --- Optional compatibility adapter ---
+def existing_reader(build_records, read_image, recognize):
+    def read(name, blob):
+        for r in build_records(name,blob):
+            meta=dict(r["document_metadata"])
+            c=Chunk(meta.pop("document_name"),r.get("section",""),list(r.get("pages") or []),
+                    metadata=meta,extra={k:v for k,v in r.items() if k not in {
+                        "document_metadata","content","pages","section","images","tables"}})
+            body=r.get("content") or []
+            for line in ([body] if isinstance(body,str) else body): c.add(line)
+            for t in r.get("tables") or []:
+                if not isinstance(t,dict) or "data" not in t: raise ValueError("Unknown table schema")
+                c.table(t["data"],**{k:v for k,v in t.items() if k!="data"})
+            for ref in r.get("images") or []:
+                image_text(c,ref,read_image(name,ref),recognize)
+            c.content=list(dict.fromkeys(c.content))
+            yield c
+    return read
+
+# --- Databricks adapters ---
+from html.parser import HTMLParser
+from contextlib import closing
+class TableText(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.parts=[]
+    def handle_data(self,data):
+        self.parts.append(data)
+    def handle_endtag(self,tag):
+        if tag in ("td","th"): self.parts.append(" | ")
+        if tag=="tr": self.parts.append("\n")
+
+class DatabricksIO:
+    def __init__(self, client, spark, endpoint):
+        self.client,self.spark,self.endpoint=client,spark,endpoint
+    def sources(self, folder):
+        # Walk the authoritative input only; keep outputs outside this tree.
+        base=folder.rstrip("/")+"/"
+        def visit(path):
+            for e in sorted(self.client.files.list_directory_contents(path),key=lambda x:x.path):
+                if e.is_directory: yield from visit(e.path)
+                else:
+                    with closing(self.client.files.download(e.path).contents) as stream:
+                        yield e.path[len(base):],stream.read()
+        yield from visit(base.rstrip("/"))
+    def ocr(self,blob):
+        from pyspark.sql import functions as F
+        # Do not pass arbitrary document text into SQL.
+        raw=self.spark.createDataFrame([(bytearray(blob),)],"content binary").select(
+            F.expr("CAST(ai_parse_document(content) AS STRING)").alias("j")).first().j
+        data=json.loads(raw)
+        if data.get("error_status"): raise RuntimeError(str(data["error_status"]))
+        items=[]
+        for e in data["document"]["elements"]:
+            value=words(e.get("content"))
+            if not value: continue
+            if e["type"]=="table":
+                parser=TableText(); parser.feed(value); value="".join(parser.parts).strip()
+            if e["type"]!="figure": items.append(value)
+        return "\n".join(items)
+    def vector(self,text):
+        r=self.client.serving_endpoints.query(name=self.endpoint,input=text)
+        if not r.data or len(r.data)!=1: raise ValueError("Expected one endpoint result")
+        return r.data[0].embedding
+    def publish(self,payload,rows,json_path,table):
+        # New output names only. Never append to or replace the reference table.
+        if not re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*\.scratch_\w+",table):
+            raise ValueError("Expected catalog.schema.scratch_<new_run>")
+        if "/scratch/" not in json_path or not json_path.startswith("/Volumes/"):
+            raise ValueError("Expected a scratch volume subdirectory")
+        if not rows or len(rows)!=len(payload["chunks"]):
+            raise ValueError("Refusing to publish partial or empty results")
+        if self.spark.catalog.tableExists(table): raise FileExistsError(table)
+        encoded=json.dumps(payload,ensure_ascii=False,allow_nan=False).encode()
+        self.client.files.create_directory(posixpath.dirname(json_path))
+        self.client.files.upload(json_path,BytesIO(encoded),overwrite=False)
+        with closing(self.client.files.download(json_path).contents) as f:
+            if f.read()!=encoded: raise IOError("JSON readback mismatch; no Delta write")
+        frame=self.spark.createDataFrame(rows,"chunk_number long, chunk_json string, embedding array<float>")
+        frame.write.format("delta").mode("errorifexists").saveAsTable(table)
+        from pyspark.sql import functions as F
+        snap=self.spark.table(table)
+        result=snap.agg(F.count("*"),F.countDistinct("chunk_number"),F.count("embedding"),
+                        F.min(F.size("embedding")),F.max(F.size("embedding"))).first()
+        n=len(payload["chunks"]); d=len(rows[0][2])
+        if tuple(result)!=(n,n,n,d,d): raise RuntimeError("Reject scratch outputs: persisted parity failed")
+        return n
+
+# --- Run configuration and entry point ---
+INPUT="/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents"
+JSON_OUT="/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/pilot_001/chunks.json"
+TABLE_OUT="wholesale_gold_rag_dev.rag_solution.scratch_embedded_chunks_pilot_001"
+RUN=False
+RUN_OFFLINE_CHECKS=False
+ALLOW_MANAGED_OCR=False
+
+def run_notebook(spark):
+    from databricks.sdk import WorkspaceClient
+
+    io=DatabricksIO(WorkspaceClient(),spark,"databricks-bge-large-en")
+    def recognize(blob):
+        if not ALLOW_MANAGED_OCR: raise ValueError("Image needs OCR; managed OCR not approved")
+        return io.ocr(blob)
+    readers={".pdf":pdf_reader(recognize),".docx":word_reader(recognize),
+             ".xlsx":excel_reader,".xlsm":excel_reader,".pptx":ppt_reader(recognize)}
+    payload,rows,counts=Pipeline(readers,io.vector).run(io.sources(INPUT))
+    print("Chunks by source:",counts)
+    print("First chunk fields:",list(payload["chunks"][0]))
+    print("Embedded and stored:",io.publish(payload,rows,JSON_OUT,TABLE_OUT))
+    spark.table(TABLE_OUT).printSchema()
+    display(spark.table(TABLE_OUT).select("chunk_number","chunk_json").limit(3))
+
+# --- Offline contract checks ---
+def contract_checks():
+    def fixture(name,blob):
+        c=Chunk(name,"Alarm table",pages=[1])
+        if blob==b"mixed": c.add("Operator notes")
+        c.table([["Alarm","Limit"],["ABC","42"]])
+        yield c
+    p=Pipeline({".pdf":fixture},lambda text:[0.5,1.0])
+    payload,rows,_=p.run([("a.pdf",b"mixed"),("b.pdf",b"table")])
+    assert len(payload["chunks"])==len(rows)==2
+    for c in payload["chunks"]:
+        assert any("Limit: 42" in s for s in c["content"]) and c["tables"]
+    assert "Operator notes" in payload["chunks"][0]["content"]
+    c=Chunk("scan.pdf","scan"); image_text(c,"p1",b"img",lambda b:"Pump 9")
+    assert c.wire()["content"]==["Pump 9"] and c.images==["p1"]
+    for action in [lambda:Chunk("x","blank").wire(),
+                   lambda:image_text(c,"p2",b"",lambda b:" "),
+                   lambda:Pipeline({".pdf":fixture},lambda t:[]).run([("bad.pdf",b"")])]:
+        try: action()
+        except (RuntimeError,ValueError): pass
+        else: raise AssertionError("Failure was not surfaced")
+    print("Contract checks passed")
+
+if RUN_OFFLINE_CHECKS:
+    contract_checks()
+if RUN:
+    run_notebook(spark)
+```
+
+## Implementation notes
+
+One model for all formats. Content is always a list of real text fragments; structured fields remain separate. Source headings, row coordinates and image filenames alone are not substitutes for searchable content. Missing OCR for a substantive image is an error by default, not a silently skipped vector. Review non-text images manually rather than invent descriptions.
+
+No intermediate source files are overwritten. PDFs group numbered top-level sections; an unheaded preamble is retained, not silently dropped. Scans and embedded images use the OCR callback. The image reference addresses the source and page/slide/part rather than a collision-prone extracted filename. Raw input remains the authoritative image store. Adjust a downstream image viewer if it expects physical extracted-image paths.
+
+If exact existing PDF headings, document IDs, revision metadata, custom keys, or Word conversion behavior are contractual, prefer this adapter over swapping extractors. Supply the original **in-memory read-only** per-document builder and a callback resolving each image to its exact source bytes. Do not call an old global runner that overwrites its own output or silently drops pages. Validate that the old extractor emitted all expected source pages, including image-only pages. If images were saved under ambiguous filenames across documents, fix image lookup upstream before using this adapter. Pass the resulting reader in the suffix registry instead of the independent reader in the cell.
+
+Requires permission to read a Unity Catalog volume, invoke the BGE endpoint and, for images, use the managed parser. Check site policy, regional availability, DBR 17.3+ / supported serverless environment 3+, costs and supported image formats. Reference: [Azure Databricks ai_parse_document](https://learn.microsoft.com/en-us/azure/databricks/sql/language-manual/functions/ai_parse_document). Use extracted text/captions only; a generated figure description is not OCR. No network-service fallback. Table HTML in OCR is reduced to readable text rather than embedding markup. Complex scanned tables require header/row fidelity testing; keep original image reference.
+
+## Pilot acceptance / boundaries
+- Compare the source manifest, sample JSON fields, actual pages, sheets and slide order against the reference. Input folder is recursively inventoried; unsupported types halt instead of being silently ignored. Use a clean fixture volume, without temporary Office files or generated artifacts.
+- Same output envelope, original typed Delta columns, endpoint and retrieval-ready semantics, not a promise of identical chunk boundaries. Direct DOCX processing does not reproduce Word-to-PDF pagination or floating text boxes; PPT notes/SmartArt/chart rendering and Excel drawing objects are not covered. PDF layout/reading order and repeated headers require fixture checks. Add format-specific source metadata if your workspace depends on custom metadata extraction; preserving a document's ID/revision requires the original extractor, not guessing. Empty visual-only sections block the run; do not count them as successfully indexed.
+- Test one native PDF table, mixed paragraph/table page, scanned page, labeled image, Word doc, Excel sheet and slide deck. Verify an actual value/label appears in chunk content before approving model calls. Verify long content stays within the endpoint token limit using its tokenizer before production; do not silently truncate long chunks. This reference-sized driver implementation is not for unbounded datasets.
+- JSON and Delta are two separate stores, not a distributed transaction. Only treat the run as complete after both readback checks pass. If Delta fails after JSON upload, that scratch JSON is an incomplete run; do not promote it. Reusing a run name refuses overwrite; a fresh run name produces a separate snapshot, not duplicates in an existing table. No automatic promotion, retries, or production writes.
