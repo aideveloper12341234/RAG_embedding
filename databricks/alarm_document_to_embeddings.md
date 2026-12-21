@@ -1,14 +1,17 @@
 # Document loading to embeddings | Databricks development notebook
 
-**One manual run; one validated vector per emitted chunk.** Copy the single Python block below into one Databricks notebook cell. There are no separate project modules to create or import. Install approved versions of pymupdf, openpyxl, python-pptx, python-docx, and databricks-sdk in the notebook environment beforehand. No scheduler, retrieval, BM25, generation, deployment, or modification to the original notebook.
+**One manual run; one validated vector per emitted chunk.** Copy Cell 1 into one Databricks Python cell. Put Cell 2 below it as a separate reporting cell. There are no separate project modules to create or import. Install approved versions of pymupdf, openpyxl, python-pptx, python-docx, and databricks-sdk in the notebook environment beforehand. No scheduler, retrieval, BM25, generation, deployment, or modification to the original notebook.
 
 **Shift+Enter runs the pipeline.** It invokes the Databricks embedding endpoint, sends images or scanned pages that need OCR to workspace-managed parsing, and writes new scratch JSON and Delta outputs. Confirm workspace approval, parser availability, and usage costs first. Check INPUT, JSON_OUT, and TABLE_OUT before running; use new scratch outputs, never the original table. Set ALLOW_MANAGED_OCR=False if your workspace has not approved it; inputs that require OCR will then stop the run rather than silently lose content.
 
 For an offline check instead, set RUN=False and RUN_OFFLINE_CHECKS=True.
 
-## Single Python cell
+## Cell 1: Document-to-embedding pipeline
 
 ```python
+# Clear the previous report even when this execution is configured not to run.
+OCR_RUN = None
+
 # --- Chunk model and pipeline ---
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -311,6 +314,37 @@ class DatabricksIO:
         if tuple(result)!=(n,n,n,d,d): raise RuntimeError("Reject scratch outputs: persisted parity failed")
         return n
 
+# --- Per-run OCR accounting (not persisted) ---
+@dataclass
+class OcrRun:
+    status: str = "incomplete"
+    attempted: int = 0
+    with_text: int = 0
+    no_text: int = 0
+    errors: int = 0
+    published_image_occurrences: int = 0
+
+    def recognize(self, reader, blob):
+        self.attempted += 1
+        try:
+            text = words(reader(blob))
+        except Exception:
+            self.errors += 1
+            raise
+        if text:
+            self.with_text += 1
+        else:
+            self.no_text += 1
+        return text
+
+    def publish(self, checked_write):
+        # Current readers add every nonblank OCR result to chunk content.
+        # A chunk with OCR text cannot be excluded by the empty-chunk guard.
+        count = checked_write()  # returns only after JSON and Delta verify
+        self.published_image_occurrences = self.with_text
+        self.status = "published"
+        return count
+
 # --- Run configuration and entry point ---
 INPUT="/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents"
 JSON_OUT="/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/pilot_001/chunks.json"
@@ -320,19 +354,22 @@ RUN_OFFLINE_CHECKS=False
 ALLOW_MANAGED_OCR=True
 
 def run_notebook(spark):
+    global OCR_RUN
+    OCR_RUN = stats = OcrRun()
     print(f"Starting document-to-embedding pipeline. Scratch table: {TABLE_OUT}", flush=True)
     from databricks.sdk import WorkspaceClient
 
     io=DatabricksIO(WorkspaceClient(),spark,"databricks-bge-large-en")
     def recognize(blob):
         if not ALLOW_MANAGED_OCR: raise ValueError("Image needs OCR; managed OCR not approved")
-        return io.ocr(blob)
+        return stats.recognize(io.ocr, blob)
     readers={".pdf":pdf_reader(recognize),".docx":word_reader(recognize),
              ".xlsx":excel_reader,".xlsm":excel_reader,".pptx":ppt_reader(recognize)}
     payload,rows,counts=Pipeline(readers,io.vector).run(io.sources(INPUT))
     print("Chunks by source:",counts)
     print("First chunk fields:",list(payload["chunks"][0]))
-    print("Embedded and stored:",io.publish(payload,rows,JSON_OUT,TABLE_OUT))
+    print("Embedded and stored:",
+          stats.publish(lambda:io.publish(payload,rows,JSON_OUT,TABLE_OUT)))
     spark.table(TABLE_OUT).printSchema()
     display(spark.table(TABLE_OUT).select("chunk_number","chunk_json").limit(3))
 
@@ -398,6 +435,24 @@ def contract_checks():
         assert isinstance(exc.__cause__, ValueError)
     else:
         raise AssertionError("An OCR error must not be treated as blank text")
+    stats = OcrRun()
+    assert stats.recognize(lambda b:"Pump 9", b"img") == "Pump 9"
+    assert stats.recognize(lambda b:" ", b"img") == ""
+    for fn in (lambda: stats.recognize(failed_ocr, b"img"),
+               lambda: stats.publish(lambda: failed_ocr(b"write"))):
+        try:
+            fn()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected failure")
+    assert (stats.attempted, stats.with_text, stats.no_text, stats.errors) == (3, 1, 1, 1)
+    assert stats.status == "incomplete" and stats.published_image_occurrences == 0
+    success = OcrRun()
+    success.recognize(lambda b:"Pump 9", b"img")
+    success.recognize(lambda b:"", b"img")
+    assert success.publish(lambda:2) == 2
+    assert success.status == "published" and success.published_image_occurrences == 1
     print("Contract checks passed")
 
 if RUN_OFFLINE_CHECKS:
@@ -421,3 +476,22 @@ Requires permission to read a Unity Catalog volume, invoke the BGE endpoint and,
 - Same output envelope, original typed Delta columns, endpoint and retrieval-ready semantics, not a promise of identical chunk boundaries. Direct DOCX processing does not reproduce Word-to-PDF pagination or floating text boxes; PPT notes/SmartArt/chart rendering and Excel drawing objects are not covered. PDF layout/reading order and repeated headers require fixture checks. Add format-specific source metadata if your workspace depends on custom metadata extraction; preserving a document's ID/revision requires the original extractor, not guessing. Skip and report visual-only sections with no searchable text after successful OCR. If a source has no searchable chunks left, stop before requesting embeddings or writing outputs.
 - Test one native PDF table, mixed paragraph/table page, scanned page, labeled image, Word doc, Excel sheet and slide deck. Verify an actual value/label appears in chunk content before approving model calls. Verify long content stays within the endpoint token limit using its tokenizer before production; do not silently truncate long chunks. This reference-sized driver implementation is not for unbounded datasets.
 - JSON and Delta are two separate stores, not a distributed transaction. Only treat the run as complete after both readback checks pass. If Delta fails after JSON upload, that scratch JSON is an incomplete run; do not promote it. Reusing a run name refuses overwrite; a fresh run name produces a separate snapshot, not duplicates in an existing table. No automatic promotion, retries, or production writes.
+
+
+## Cell 2: Image OCR embedding report
+
+Run this cell after Cell 1 in the same Python session. It does not call OCR or the embedding endpoint. Each OCR input is counted once per occurrence (an image placement or scanned-page region, not a unique file or a separate image vector). Multiple occurrences can contribute text to the same chunk vector. Header images skipped before OCR are not counted.
+
+```python
+stats = globals().get("OCR_RUN")
+if stats is None:
+    print("No pipeline run in this Python session.")
+else:
+    print(f"OCR attempts: {stats.attempted} | With text: {stats.with_text} | "
+          f"No text: {stats.no_text} | Errors: {stats.errors}")
+    if stats.status == "published":
+        print(f"Images/scanned regions whose OCR text contributed to verified chunk embeddings: "
+              f"{stats.published_image_occurrences}")
+    else:
+        print("Run aborted or incomplete; no verified image embedding count.")
+```
