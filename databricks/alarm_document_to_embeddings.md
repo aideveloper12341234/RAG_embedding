@@ -78,13 +78,19 @@ class Pipeline:
                 raise ValueError(f"No chunks from {name}")
             emitted = []
             for c in extracted:
+                if suffix == ".pptx" and not any(words(x) for x in c.content):
+                    print(f"WARNING: Excluded PowerPoint slide with no searchable text: "
+                          f"{c.name} / slide {c.extra.get('slide_number', 'unknown')} / {c.section}. "
+                          "Review the original slide for blank, visual-only or unsupported content "
+                          "(e.g. SmartArt/charts).", flush=True)
+                    continue
                 if c.unreadable_image_refs and not any(words(x) for x in c.content):
                     print(f"WARNING: Excluded chunk with no searchable text: {c.name} / "
                           f"{c.section} / pages {c.pages or 'n/a'}. See image warnings above.", flush=True)
                     continue
                 emitted.append(c.wire())
             if not emitted:
-                raise ValueError(f"No searchable chunks from {name}; review the reported OCR regions "
+                raise ValueError(f"No searchable chunks from {name}; review the reported OCR regions or slides "
                                  "before rerunning. No embeddings were requested.")
             chunks.extend(emitted)
             counts[name] += len(emitted)
@@ -426,6 +432,32 @@ def contract_checks():
     assert payload["chunks"][0]["images"] == ["mix.pdf#page=7&bbox=(1,2,3,4)"]
     assert "#page=7&bbox=" in log.getvalue() and "Excluded chunk" in log.getvalue()
 
+    def slide_fixture(name, blob):
+        yield Chunk(name, "Slide 1", metadata={"document_type": "pptx"},
+                    extra={"slide_number": 1})
+        if blob == b"mixed":
+            c = Chunk(name, "Slide 2", metadata={"document_type": "pptx"},
+                      extra={"slide_number": 2})
+            c.add("Valid slide text")
+            yield c
+
+    seen.clear()
+    slide_pipeline = Pipeline({".pptx": slide_fixture}, embedding_probe)
+    log = StringIO()
+    with redirect_stdout(log):
+        payload, rows, counts = slide_pipeline.run([("mix.pptx", b"mixed")])
+        try:
+            slide_pipeline.run([("blank.pptx", b"blank")])
+        except ValueError as exc:
+            assert "No searchable chunks from blank.pptx" in str(exc)
+        else:
+            raise AssertionError("A wholly unsearchable presentation must block publication")
+    assert seen == ["Valid slide text"]
+    assert len(payload["chunks"]) == len(rows) == 1 and counts == {"mix.pptx": 1}
+    assert payload["chunks"][0]["slide_number"] == 2
+    assert "mix.pptx / slide 1" in log.getvalue() and "blank.pptx / slide 1" in log.getvalue()
+    assert "unsupported content" in log.getvalue()
+
     def failed_ocr(blob):
         raise ValueError("endpoint unavailable")
     try:
@@ -463,7 +495,7 @@ if RUN:
 
 ## Implementation notes
 
-One model for all formats. Content is always a list of real text fragments; structured fields remain separate. Source headings, row coordinates and image filenames alone are not substitutes for searchable content. Successful OCR that returns no text logs the source region and preserves its image reference when the chunk has searchable text. A real OCR failure still stops the run. Review non-text images manually rather than invent descriptions.
+One model for all formats. Content is always a list of real text fragments; structured fields remain separate. Source headings, row coordinates and image filenames alone are not substitutes for searchable content. Successful OCR that returns no text logs the source region and preserves its image reference when the chunk has searchable text. A real OCR failure still stops the run. Review non-text images manually rather than invent descriptions. PowerPoint slides with no text after supported extraction are excluded with an exact slide-number warning, not embedded as placeholders; inspect those slides for visual-only or unsupported content.
 
 No intermediate source files are overwritten. PDFs group numbered top-level sections; an unheaded preamble is retained, not silently dropped. Scans and embedded images use the OCR callback. The image reference addresses the source and page/slide/part rather than a collision-prone extracted filename. Raw input remains the authoritative image store. Adjust a downstream image viewer if it expects physical extracted-image paths.
 
@@ -473,7 +505,7 @@ Requires permission to read a Unity Catalog volume, invoke the BGE endpoint and,
 
 ## Pilot acceptance / boundaries
 - Compare the source manifest, sample JSON fields, actual pages, sheets and slide order against the reference. Input folder is recursively inventoried; unsupported types halt instead of being silently ignored. Use a clean fixture volume, without temporary Office files or generated artifacts.
-- Same output envelope, original typed Delta columns, endpoint and retrieval-ready semantics, not a promise of identical chunk boundaries. Direct DOCX processing does not reproduce Word-to-PDF pagination or floating text boxes; PPT notes/SmartArt/chart rendering and Excel drawing objects are not covered. PDF layout/reading order and repeated headers require fixture checks. Add format-specific source metadata if your workspace depends on custom metadata extraction; preserving a document's ID/revision requires the original extractor, not guessing. Skip and report visual-only sections with no searchable text after successful OCR. If a source has no searchable chunks left, stop before requesting embeddings or writing outputs.
+- Same output envelope, original typed Delta columns, endpoint and retrieval-ready semantics, not a promise of identical chunk boundaries. Direct DOCX processing does not reproduce Word-to-PDF pagination or floating text boxes; PPT notes/SmartArt/chart rendering and Excel drawing objects are not covered. PDF layout/reading order and repeated headers require fixture checks. Add format-specific source metadata if your workspace depends on custom metadata extraction; preserving a document's ID/revision requires the original extractor, not guessing. Skip and report visual-only sections with no searchable text after successful OCR, and PowerPoint slides with no searchable text after supported extraction. If a source has no searchable chunks left, stop before requesting embeddings or writing outputs.
 - Test one native PDF table, mixed paragraph/table page, scanned page, labeled image, Word doc, Excel sheet and slide deck. Verify an actual value/label appears in chunk content before approving model calls. Verify long content stays within the endpoint token limit using its tokenizer before production; do not silently truncate long chunks. This reference-sized driver implementation is not for unbounded datasets.
 - JSON and Delta are two separate stores, not a distributed transaction. Only treat the run as complete after both readback checks pass. If Delta fails after JSON upload, that scratch JSON is an incomplete run; do not promote it. Reusing a run name refuses overwrite; a fresh run name produces a separate snapshot, not duplicates in an existing table. No automatic promotion, retries, or production writes.
 
