@@ -127,7 +127,56 @@ def image_text(chunk, ref, blob, recognize):
         print(f"WARNING: OCR returned no readable text for {chunk.name} / {ref}. "
               "Review the original region if it contains important information.", flush=True)
 
-def pdf_reader(recognize):
+def pdf_image_text(chunk, page, region, ref, recognize, stats=None):
+    """Render only the visible image area; OCR errors are not rendering errors."""
+    import pymupdf as fitz
+
+    def review(reason):
+        chunk.images.append(ref)
+        chunk.unreadable_image_refs.append(ref)
+        if stats is not None:
+            stats.pdf_render_skipped += 1
+        print(f"WARNING: PDF region not rendered; OCR not attempted: {ref}. "
+              f"Reason: {reason}. Review the original region.", flush=True)
+
+    if not all(map(math.isfinite, region)) or region.is_empty or region.is_infinite:
+        return review("invalid source rectangle")
+    clip = (region * page.rotation_matrix) & page.rect
+    if clip.is_empty or not all(map(math.isfinite, clip)):
+        return review("region does not intersect this page")
+
+    # Bound the raster before allocating it, leaving room for outward pixel rounding.
+    w, h = clip.width, clip.height
+    dpi = min(200, int(72 * min(8190 / w, 8190 / h, 3998 / math.sqrt(w * h))))
+    if dpi < 1:
+        return review("area exceeds raster size limit even at 1 DPI")
+    reason = "empty or oversized raster"
+    for resolution in dict.fromkeys((dpi, max(1, dpi // 2))):
+        extent = (clip * fitz.Matrix(resolution / 72, resolution / 72)).irect
+        if not (0 < extent.width <= 8192 and 0 < extent.height <= 8192
+                and extent.width * extent.height <= 16_000_000):
+            continue
+        pix = None
+        try:
+            pix = page.get_pixmap(clip=clip, dpi=resolution)
+            if not (0 < pix.width <= 8192 and 0 < pix.height <= 8192
+                    and pix.width * pix.height <= 16_000_000):
+                continue
+            png = pix.tobytes("png")
+        except Exception as exc:
+            if "invalid bandwriter header dimensions/setup" not in str(exc).lower():
+                raise RuntimeError(f"PDF render failed for {ref} at {resolution} DPI: {exc}") from exc
+            reason = f"{type(exc).__name__} at {resolution} DPI: {exc}"
+            continue
+        finally:
+            pix = None
+        if resolution < 200:
+            print(f"PDF region rendered at {resolution} DPI: {ref}", flush=True)
+        image_text(chunk, ref, png, recognize)
+        return
+    review(reason)
+
+def pdf_reader(recognize, stats=None):
     def read(name, blob):
         import pymupdf as fitz
         with fitz.open(stream=blob, filetype="pdf") as doc:
@@ -143,10 +192,12 @@ def pdf_reader(recognize):
                     events.append((y0,x0,"text",text))
                 for info in page.get_image_info(xrefs=True):
                     rect = fitz.Rect(info["bbox"])
-                    if rect.y1 < page.rect.height * .12: continue  # existing header-logo convention
+                    bounds = page.rect * page.derotation_matrix
+                    if (not rect.is_empty and all(map(math.isfinite, rect)) and bounds.contains(rect)
+                            and rect.y1 < bounds.height * .12): continue  # existing header-logo convention
                     events.append((rect.y0,rect.x0,"image",rect))
                 if not events:
-                    events.append((0,0,"image",page.rect))  # vector-only or scanned page; review blank results
+                    events.append((0,0,"image",page.rect * page.derotation_matrix))  # vector-only or scanned page; review blank results
                 for _,__,kind,payload in sorted(events, key=lambda e:e[:2]):
                     if kind == "text":
                         for line in payload.splitlines():
@@ -161,7 +212,7 @@ def pdf_reader(recognize):
                         if kind == "table": current.table(payload[0], bbox=payload[1])
                         else:
                             ref = f"{name}#page={p}&bbox={tuple(payload)}"
-                            image_text(current,ref,page.get_pixmap(clip=payload,dpi=200).tobytes("png"),recognize)
+                            pdf_image_text(current,page,payload,ref,recognize,stats)
             if current.pages or current.content: yield current
     return read
 
@@ -329,6 +380,7 @@ class OcrRun:
     no_text: int = 0
     errors: int = 0
     published_image_occurrences: int = 0
+    pdf_render_skipped: int = 0
 
     def recognize(self, reader, blob):
         self.attempted += 1
@@ -369,7 +421,7 @@ def run_notebook(spark):
     def recognize(blob):
         if not ALLOW_MANAGED_OCR: raise ValueError("Image needs OCR; managed OCR not approved")
         return stats.recognize(io.ocr, blob)
-    readers={".pdf":pdf_reader(recognize),".docx":word_reader(recognize),
+    readers={".pdf":pdf_reader(recognize,stats),".docx":word_reader(recognize),
              ".xlsx":excel_reader,".xlsm":excel_reader,".pptx":ppt_reader(recognize)}
     payload,rows,counts=Pipeline(readers,io.vector).run(io.sources(INPUT))
     print("Chunks by source:",counts)
@@ -485,6 +537,49 @@ def contract_checks():
     success.recognize(lambda b:"", b"img")
     assert success.publish(lambda:2) == 2
     assert success.status == "published" and success.published_image_occurrences == 1
+    # Actual rotated/clipped PDF raster plus controlled renderer/OCR failures.
+    import pymupdf as fitz
+    from unittest.mock import patch
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=120,height=200)
+        page.draw_rect((0,100,50,130),color=(1,0,0),fill=(1,0,0))
+        page.set_rotation(90)
+        region = fitz.Rect(-20,100,50,130)
+        label = f"fixture.pdf#page=1&bbox={tuple(region)}"
+        checks = OcrRun()
+        def read_png(blob):
+            pix = fitz.Pixmap(blob)
+            assert pix.height > pix.width > 0
+            assert pix.pixel(pix.width//2,pix.height//2)[:3] == (255,0,0)
+            return "label"
+        def render(rect=region, ocr=read_png):
+            c = Chunk("fixture.pdf","Example")
+            pdf_image_text(c,page,rect,label,lambda blob: checks.recognize(ocr,blob),checks)
+            return c
+        assert render().content == ["label"]
+        assert not render(fitz.Rect(1,2,1,20)).content
+        assert not render(fitz.Rect(300,300,400,400)).content
+        assert (checks.attempted,checks.pdf_render_skipped) == (1,2)
+        original_encode = fitz.Pixmap.tobytes
+        sizes = []
+        error = RuntimeError("code=4: Invalid bandwriter header dimensions/setup")
+        def flakey_encode(pix,*args,**kwargs):
+            sizes.append(pix.width)
+            if len(sizes)==1: raise error
+            return original_encode(pix,*args,**kwargs)
+        with patch.object(fitz.Pixmap,"tobytes",flakey_encode):
+            assert render().content == ["label"]
+        assert len(sizes)==2 and sizes[0]>sizes[1]
+        with patch.object(fitz.Pixmap,"tobytes",side_effect=error) as encoder:
+            c = render()
+            assert not c.content and c.unreadable_image_refs==[label] and encoder.call_count==2
+        assert (checks.attempted,checks.pdf_render_skipped)==(2,3)
+        try:
+            render(ocr=failed_ocr)
+        except RuntimeError as exc:
+            assert "OCR failed" in str(exc) and isinstance(exc.__cause__,ValueError)
+        else:
+            raise AssertionError("An OCR service failure must not be skipped")
     print("Contract checks passed")
 
 if RUN_OFFLINE_CHECKS:
@@ -519,6 +614,7 @@ stats = globals().get("OCR_RUN")
 if stats is None:
     print("No pipeline run in this Python session.")
 else:
+    print(f"PDF regions not rendered (excluded from OCR attempts): {stats.pdf_render_skipped}")
     print(f"OCR attempts: {stats.attempted} | With text: {stats.with_text} | "
           f"No text: {stats.no_text} | Errors: {stats.errors}")
     if stats.status == "published":
