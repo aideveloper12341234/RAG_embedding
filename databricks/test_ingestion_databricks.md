@@ -37,7 +37,34 @@ if not endpoints:
     print("No visible endpoints. Ask the infrastructure owner for the approved ONLINE STANDARD endpoint.")
 ```
 
-## Cell 3 — Set the runtime environment and validate configuration
+## Cell 3 — Check the existing Bronze tracking table and endpoints (read-only)
+
+```python
+from databricks.sdk import WorkspaceClient
+
+client = WorkspaceClient()
+tracking_table = "wholesale_ingest_dev.bronze_sharepoint_monarchv1.sharepoint_file_state"
+spark.sql(f"DESCRIBE TABLE {tracking_table}").show(100, truncate=False)
+
+required = {"document_id", "source_version", "path", "acl_json", "arrival_status", "confirmed_deleted"}
+actual = set(spark.table(tracking_table).columns)
+missing = sorted(required - actual)
+print("Missing ingestion manifest columns:", missing)
+print("Manifest compatible:", not missing)
+
+endpoints = list(client.vector_search_endpoints.list_endpoints())
+print("Visible Vector Search endpoints:")
+for endpoint in endpoints:
+    print(endpoint.name, endpoint.endpoint_type,
+          endpoint.endpoint_status.state if endpoint.endpoint_status else "Unknown")
+if not endpoints:
+    print("No visible Vector Search endpoints. Full ingestion requires an approved endpoint.")
+```
+
+Stop here and share the output. This cell does not create or modify anything. Reuse the existing table only if its columns and authoritative access/version/deletion semantics match; otherwise use an approved compatibility view. Do not supply an invented endpoint.
+
+
+## Cell 4 — Set the runtime environment and validate configuration
 
 The Bronze and Gold volume paths and BGE settings are from the pilot. Confirm the proposed manifest, Gold/state tables and index with the resource owners. Replace the endpoint placeholder with an approved existing endpoint. Do not use the existing scratch tables for this run.
 
@@ -70,7 +97,7 @@ print("Bronze manifest schema available.")
 
 Stop if the manifest or approved endpoint is missing. The upstream engineer owns the manifest and infrastructure engineer owns endpoint/index provisioning. Do not fabricate ACLs or fallback to production resources.
 
-## Cell 4 — First-time initialization (only if new table creation is approved)
+## Cell 5 — First-time initialization (only if new table creation is approved)
 
 Run this cell only if the Gold and ingestion-state tables have not been created. It creates missing tables but does not process documents. The infrastructure owner must then provision the matching triggered Delta Sync index.
 
@@ -83,7 +110,7 @@ build_pipeline(Config.from_env(), spark=spark, client=client, initialize_tables=
 print("Gold and ingestion-state tables initialized.")
 ```
 
-## Cell 5 — Run actual ingestion
+## Cell 6 — Run actual ingestion
 
 Run once the approved manifest, tables, OCR usage and matching Vector Search index are ready. This is the same entrypoint as `python ingestion/run.py`.
 
@@ -93,7 +120,7 @@ status = main([])
 assert status == 0, f"Ingestion reported failure (exit code {status}); inspect logs"
 ```
 
-## Cell 6 — Verify Gold output (read-only)
+## Cell 7 — Verify Gold output (read-only)
 
 ```python
 gold = spark.table(os.environ["GOLD_TABLE"])
@@ -105,7 +132,7 @@ gold.selectExpr(
 ).show()
 ```
 
-## Cell 7 — Run again without any source changes
+## Cell 8 — Run again without any source changes
 
 ```python
 assert main([]) == 0
