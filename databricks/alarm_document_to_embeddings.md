@@ -1,6 +1,6 @@
 # Document loading to embeddings | Databricks development notebook
 
-**One manual run; one validated vector per emitted chunk.** Copy Cell 1 into one Databricks Python cell. Put Cell 2 below it as a separate reporting cell. There are no separate project modules to create or import. Install approved versions of pymupdf, openpyxl, python-pptx, python-docx, and databricks-sdk in the notebook environment beforehand. No scheduler, retrieval, BM25, generation, deployment, or modification to the original notebook.
+**One manual run; one validated vector per emitted chunk.** Copy Cell 1 into one Databricks Python cell. Put Cell 2 below it as a separate reporting cell. There are no separate project modules to create or import. Install approved versions of pymupdf, openpyxl, python-pptx, python-docx, Pillow, and databricks-sdk in the notebook environment beforehand. No scheduler, retrieval, BM25, generation, deployment, or modification to the original notebook.
 
 **Shift+Enter runs the pipeline.** It invokes the Databricks embedding endpoint, sends images or scanned pages that need OCR to workspace-managed parsing, and writes new scratch JSON and Delta outputs. Confirm workspace approval, parser availability, and usage costs first. Check INPUT, JSON_OUT, and TABLE_OUT before running; use new scratch outputs, never the original table. Set ALLOW_MANAGED_OCR=False if your workspace has not approved it; inputs that require OCR will then stop the run rather than silently lose content.
 
@@ -34,6 +34,7 @@ class Chunk:
     metadata: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
     unreadable_image_refs: list = field(default_factory=list, repr=False)
+    image_format_reviews: list = field(default_factory=list, repr=False)
 
     def add(self, value):
         value = words(value)
@@ -56,9 +57,12 @@ class Chunk:
     def wire(self):
         if not self.content or not any(words(x) for x in self.content):
             raise ValueError(f"No searchable text: {self.name} / {self.section} / {self.pages}")
-        return dict(section=self.section, pages=self.pages, content=self.content,
-                    tables=self.tables, images=self.images,
-                    document_metadata={**self.metadata, "document_name": self.name}, **self.extra)
+        record = dict(section=self.section, pages=self.pages, content=self.content,
+                      tables=self.tables, images=self.images,
+                      document_metadata={**self.metadata, "document_name": self.name}, **self.extra)
+        if self.image_format_reviews:
+            record["image_format_reviews"] = list(self.image_format_reviews)
+        return record
 
 class Reader(Protocol):
     def __call__(self, name: str, blob: bytes) -> Iterable[Chunk]: ...
@@ -69,6 +73,7 @@ class Pipeline:
 
     def run(self, sources):
         chunks, counts = [], Counter()
+        image_format_reviews = []
         for name, blob in sources:
             suffix = PurePosixPath(name).suffix.lower()
             if suffix not in self.readers:
@@ -78,6 +83,7 @@ class Pipeline:
                 raise ValueError(f"No chunks from {name}")
             emitted = []
             for c in extracted:
+                image_format_reviews.extend(c.image_format_reviews)
                 if suffix == ".pptx" and not any(words(x) for x in c.content):
                     print(f"WARNING: Excluded PowerPoint slide with no searchable text: "
                           f"{c.name} / slide {c.extra.get('slide_number', 'unknown')} / {c.section}. "
@@ -111,13 +117,76 @@ class Pipeline:
             rows.append((i, json.dumps(c, ensure_ascii=False), vec))
         if len(chunks) != len(rows):
             raise RuntimeError("Count mismatch; refusing publication")
-        return {"chunks": chunks}, rows, dict(counts)
+        payload = {"chunks": chunks}
+        if image_format_reviews:
+            payload["image_format_reviews"] = image_format_reviews
+        return payload, rows, dict(counts)
 
 # --- Document readers ---
+class ImageFormatRejected(ValueError):
+    """Only a specific input image is unsupported; never an OCR service outage."""
+
+
+def normalized_ocr_image(blob):
+    """Decode actual raster bytes, validate dimensions, encode a bounded RGB PNG."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    import warnings
+    if not blob:
+        raise ImageFormatRejected("empty image bytes")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(blob)) as image:
+                if image.format in {"WMF", "EMF", "EPS", "PDF"}:
+                    raise ImageFormatRejected(f"{image.format} vector image requires a supported renderer")
+                w, h = image.size
+                if min(w, h) <= 0 or w*h > 50_000_000:
+                    raise ImageFormatRejected(f"image dimensions outside decode limit: {w}x{h}")
+                if getattr(image, "n_frames", 1) != 1:
+                    raise ImageFormatRejected("multi-frame image requires manual review")
+                image.load()  # Force decoding before submitting anything to OCR.
+                image = ImageOps.exif_transpose(image)
+                scale = min(1, 8192/max(image.size), math.sqrt(16_000_000/(image.width*image.height)))
+                if scale < 1:
+                    image.thumbnail((max(1,int(image.width*scale)),max(1,int(image.height*scale))),
+                                    Image.Resampling.LANCZOS)
+                rgba = image.convert("RGBA")
+                rgb = Image.new("RGB", rgba.size, "white")
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+                out = BytesIO()
+                rgb.save(out, format="PNG")
+                return out.getvalue()
+    except ImageFormatRejected:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError,
+            Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ImageFormatRejected(f"invalid or unsupported image: {type(exc).__name__}: {exc}") from exc
+
+
+def check_ocr_status(data):
+    errors = data.get("error_status")
+    if not errors:
+        return
+    # The parser may return per-page error objects. Do not swallow mixed or unknown failures.
+    if isinstance(errors,list) and all(
+            isinstance(e,dict) and isinstance(e.get("error_message"),str)
+            and e["error_message"].strip().casefold().startswith("unsupported file format:")
+            for e in errors):
+        raise ImageFormatRejected(f"parser rejected normalized image: {errors}")
+    raise RuntimeError(str(errors))
+
+
 def image_text(chunk, ref, blob, recognize):
     chunk.images.append(ref)
     try:
         text = words(recognize(blob))
+    except ImageFormatRejected as exc:
+        chunk.unreadable_image_refs.append(ref)
+        reason = str(exc)
+        chunk.image_format_reviews.append({"document_name":chunk.name,"reference":ref,"reason":reason})
+        print(f"WARNING: Image format rejected; manual review required: {chunk.name} / {ref}. "
+              f"Reason: {reason}. Continuing with searchable document text.", flush=True)
+        return
     except Exception as exc:
         raise RuntimeError(f"OCR failed for {chunk.name} / {ref}: {exc}") from exc
     if text:
@@ -330,11 +399,12 @@ class DatabricksIO:
         yield from visit(base.rstrip("/"))
     def ocr(self,blob):
         from pyspark.sql import functions as F
+        blob = normalized_ocr_image(blob)
         # Do not pass arbitrary document text into SQL.
         raw=self.spark.createDataFrame([(bytearray(blob),)],"content binary").select(
             F.expr("CAST(ai_parse_document(content) AS STRING)").alias("j")).first().j
         data=json.loads(raw)
-        if data.get("error_status"): raise RuntimeError(str(data["error_status"]))
+        check_ocr_status(data)
         items=[]
         for e in data["document"]["elements"]:
             value=words(e.get("content"))
@@ -379,6 +449,7 @@ class OcrRun:
     with_text: int = 0
     no_text: int = 0
     errors: int = 0
+    input_format_rejected: int = 0
     published_image_occurrences: int = 0
     pdf_render_skipped: int = 0
 
@@ -386,6 +457,9 @@ class OcrRun:
         self.attempted += 1
         try:
             text = words(reader(blob))
+        except ImageFormatRejected:
+            self.input_format_rejected += 1
+            raise
         except Exception:
             self.errors += 1
             raise
@@ -425,6 +499,7 @@ def run_notebook(spark):
              ".xlsx":excel_reader,".xlsm":excel_reader,".pptx":ppt_reader(recognize)}
     payload,rows,counts=Pipeline(readers,io.vector).run(io.sources(INPUT))
     print("Chunks by source:",counts)
+    print("Image format reviews (saved in scratch JSON):",len(payload.get("image_format_reviews",[])))
     print("First chunk fields:",list(payload["chunks"][0]))
     print("Embedded and stored:",
           stats.publish(lambda:io.publish(payload,rows,JSON_OUT,TABLE_OUT)))
@@ -580,6 +655,44 @@ def contract_checks():
             assert "OCR failed" in str(exc) and isinstance(exc.__cause__,ValueError)
         else:
             raise AssertionError("An OCR service failure must not be skipped")
+    # Actual unsupported raster conversion, invalid bytes and exact parser error.
+    from PIL import Image
+    bmp = BytesIO()
+    Image.new("RGB",(64,32),"red").save(bmp,format="BMP")
+    image_bytes = normalized_ocr_image(bmp.getvalue())
+    with Image.open(BytesIO(image_bytes)) as im:
+        assert im.format == "PNG" and im.size == (64,32) and im.getpixel((1,1)) == (255,0,0)
+    for bad in (b"",b"not an image"):
+        try: normalized_ocr_image(bad)
+        except ImageFormatRejected: pass
+        else: raise AssertionError("Invalid image must be rejected before OCR")
+    rejection = [{"error_message":"Unsupported file format: unknown","page_id":0}]
+    try: check_ocr_status({"error_status":rejection})
+    except ImageFormatRejected: pass
+    else: raise AssertionError("Exact reported parser error was not classified")
+    try: check_ocr_status({"error_status":rejection+[{"error_message":"endpoint unavailable"}]})
+    except RuntimeError: pass
+    else: raise AssertionError("Mixed OCR errors must not be treated as format failures")
+    format_stats = OcrRun()
+    def format_ocr(blob):
+        def reader(b):
+            normalized_ocr_image(b)
+            check_ocr_status({"error_status":rejection})
+        return format_stats.recognize(reader,blob)
+    def unsupported_picture_fixture(name,blob):
+        c=Chunk(name,"Slide 10",extra={"slide_number":10})
+        c.add("Operator notes")
+        c.table([["Alarm","Limit"],["ABC","42"]])
+        image_text(c,f"{name}#slide=10&shape=6146",blob,format_ocr)
+        yield c
+    result, vectors, counts = Pipeline({".pptx":unsupported_picture_fixture},
+                                    lambda text:[0.5]).run([("fixture.pptx",bmp.getvalue()),
+                                                            ("invalid.pptx",b"bad")])
+    assert len(result["chunks"]) == len(vectors) == len(result["image_format_reviews"]) == 2
+    assert all(c["tables"] and "Alarm: ABC | Limit: 42" in c["content"] for c in result["chunks"])
+    assert result["image_format_reviews"][0]["reference"] == "fixture.pptx#slide=10&shape=6146"
+    assert all(c["image_format_reviews"] for c in result["chunks"])
+    assert (format_stats.attempted,format_stats.input_format_rejected,format_stats.errors)==(2,2,0)
     print("Contract checks passed")
 
 if RUN_OFFLINE_CHECKS:
@@ -590,7 +703,7 @@ if RUN:
 
 ## Implementation notes
 
-One model for all formats. Content is always a list of real text fragments; structured fields remain separate. Source headings, row coordinates and image filenames alone are not substitutes for searchable content. Successful OCR that returns no text logs the source region and preserves its image reference when the chunk has searchable text. A real OCR failure still stops the run. Review non-text images manually rather than invent descriptions. PowerPoint slides with no text after supported extraction are excluded with an exact slide-number warning, not embedded as placeholders; inspect those slides for visual-only or unsupported content.
+One model for all formats. Content is always a list of real text fragments; structured fields remain separate. Source headings, row coordinates and image filenames alone are not substitutes for searchable content. Successful OCR that returns no text logs the source region and preserves its image reference when the chunk has searchable text. Unsupported or invalid embedded image inputs are normalized to validated PNG when possible. An unconvertible or explicitly format-rejected image is logged and saved under the scratch JSON top-level image_format_reviews list; the remainder of the document is still searchable. These are review-required incomplete image extractions, not successful OCR. A genuine OCR service failure still stops the run. Review non-text images manually rather than invent descriptions. PowerPoint slides with no text after supported extraction are excluded with an exact slide-number warning, not embedded as placeholders; inspect those slides for visual-only or unsupported content.
 
 No intermediate source files are overwritten. PDFs group numbered top-level sections; an unheaded preamble is retained, not silently dropped. Scans and embedded images use the OCR callback. The image reference addresses the source and page/slide/part rather than a collision-prone extracted filename. Raw input remains the authoritative image store. Adjust a downstream image viewer if it expects physical extracted-image paths.
 
@@ -602,12 +715,12 @@ Requires permission to read a Unity Catalog volume, invoke the BGE endpoint and,
 - Compare the source manifest, sample JSON fields, actual pages, sheets and slide order against the reference. Input folder is recursively inventoried; unsupported types halt instead of being silently ignored. Use a clean fixture volume, without temporary Office files or generated artifacts.
 - Same output envelope, original typed Delta columns, endpoint and retrieval-ready semantics, not a promise of identical chunk boundaries. Direct DOCX processing does not reproduce Word-to-PDF pagination or floating text boxes; PPT notes/SmartArt/chart rendering and Excel drawing objects are not covered. PDF layout/reading order and repeated headers require fixture checks. Add format-specific source metadata if your workspace depends on custom metadata extraction; preserving a document's ID/revision requires the original extractor, not guessing. Skip and report visual-only sections with no searchable text after successful OCR, and PowerPoint slides with no searchable text after supported extraction. If a source has no searchable chunks left, stop before requesting embeddings or writing outputs.
 - Test one native PDF table, mixed paragraph/table page, scanned page, labeled image, Word doc, Excel sheet and slide deck. Verify an actual value/label appears in chunk content before approving model calls. Verify long content stays within the endpoint token limit using its tokenizer before production; do not silently truncate long chunks. This reference-sized driver implementation is not for unbounded datasets.
-- JSON and Delta are two separate stores, not a distributed transaction. Only treat the run as complete after both readback checks pass. If Delta fails after JSON upload, that scratch JSON is an incomplete run; do not promote it. Reusing a run name refuses overwrite; a fresh run name produces a separate snapshot, not duplicates in an existing table. No automatic promotion, retries, or production writes.
+- JSON and Delta are two separate stores, not a distributed transaction. Only treat the run as complete after both readback checks pass. If Delta fails after JSON upload, that scratch JSON is an incomplete run; do not promote it. Reusing a run name refuses overwrite; a fresh run name produces a separate snapshot, not duplicates in an existing table. No automatic promotion, retries, or production writes. Review image_format_reviews before accepting a scratch run; an unreadable entire source still blocks publication.
 
 
 ## Cell 2: Image OCR embedding report
 
-Run this cell after Cell 1 in the same Python session. It does not call OCR or the embedding endpoint. Each OCR input is counted once per occurrence (an image placement or scanned-page region, not a unique file or a separate image vector). Multiple occurrences can contribute text to the same chunk vector. Header images skipped before OCR are not counted.
+Run this cell after Cell 1 in the same Python session. It does not call OCR or the embedding endpoint. Each OCR input check (including pre-validation and parser format rejections) is counted once per occurrence (an image placement or scanned-page region, not a unique file or a separate image vector). Multiple occurrences can contribute text to the same chunk vector. Header images skipped before OCR are not counted.
 
 ```python
 stats = globals().get("OCR_RUN")
@@ -615,8 +728,11 @@ if stats is None:
     print("No pipeline run in this Python session.")
 else:
     print(f"PDF regions not rendered (excluded from OCR attempts): {stats.pdf_render_skipped}")
-    print(f"OCR attempts: {stats.attempted} | With text: {stats.with_text} | "
-          f"No text: {stats.no_text} | Errors: {stats.errors}")
+    print(f"OCR inputs checked: {stats.attempted} | With text: {stats.with_text} | "
+          f"No text: {stats.no_text} | Format rejected: {stats.input_format_rejected} | "
+          f"Service/other errors: {stats.errors}")
+    if stats.input_format_rejected:
+        print("Review the image_format_reviews list in scratch JSON if published, and source warnings above.")
     if stats.status == "published":
         print(f"Images/scanned regions whose OCR text contributed to verified chunk embeddings: "
               f"{stats.published_image_occurrences}")
