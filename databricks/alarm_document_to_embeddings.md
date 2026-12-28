@@ -898,64 +898,294 @@ for c, name, page_number, bbox, ref in samples[SAMPLE_OFFSET:SAMPLE_OFFSET + SAM
 
 ## Cell 6: Compare individual images with OCR-only text
 
-Run after Cells 1 and 5 have defined their functions in the same Python session (Cell 1 may have failed at the Delta write). Do not rerun Cell 1 merely for this diagnostic. This cell uses the same original PDF crop/rendering method and Databricks OCR implementation as ingestion for up to three selected image regions. It makes at most three managed OCR requests, which may incur usage charges; run only with workspace approval. No embeddings are generated, and no JSON or Delta tables are modified. The result is a fresh OCR-only reading, not historical per-image OCR provenance, which was not retained separately in the recovered JSON.
+Standalone diagnostic: run only this cell, even in a fresh Python session. It reads the recovered JSON, recreates the same bounded PDF raster and OCR helpers from Cell 1, and makes at most three managed OCR requests (usage charges may apply). It does not require Cell 1 or Cell 5 to have run, generate embeddings, or modify data. The displayed text is fresh OCR output, not historical per-image provenance. Change SAMPLE_OFFSET to inspect additional groups.
 
 ```python
-import base64
-import html
-from contextlib import closing
-import pymupdf as fitz
-from databricks.sdk import WorkspaceClient
+# Run only with workspace approval; at most three managed OCR requests.
+SAMPLE_OFFSET = 0
+ALLOW_SAMPLE_OCR = True
+if not ALLOW_SAMPLE_OCR:
+    raise RuntimeError("Sample OCR is not enabled.")
 
-if not all(k in globals() for k in ("DatabricksIO", "pdf_image_text", "Chunk", "samples", "INPUT_DIR")):
-    raise RuntimeError("Run Cell 5 and ensure Cell 1 definitions are available in this session.")
-if not globals().get("ALLOW_MANAGED_OCR", False):
-    raise RuntimeError("Managed OCR is not enabled for this notebook.")
+def run_ocr_audit():
+    import ast, base64, html, json, math, re
+    from contextlib import closing
+    from dataclasses import dataclass, field
+    from io import BytesIO
+    from pathlib import PurePosixPath
+    from html.parser import HTMLParser
+    from databricks.sdk import WorkspaceClient
+    import pymupdf as fitz
 
-audit_io = DatabricksIO(WorkspaceClient(), spark, "databricks-bge-large-en")
-sample_start = globals().get("SAMPLE_OFFSET", 0)
+    INPUT_DIR = "/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents"
+    JSON_PATH = globals().get("RECOVERED_CHUNKS_PATH", "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output/chunks_pilot_001_recovered.json")
 
-for saved_chunk, name, page_number, bbox, ref in samples[sample_start:sample_start + 3]:
-    captured = {}
-    audit_chunk = Chunk(name, "OCR-only sample")
+    def words(x):
+        return "" if x is None else str(x).strip()
 
-    def recognize_sample(blob):
-        captured["image"] = blob
-        return audit_io.ocr(blob)
+    @dataclass
+    class Chunk:
+        name: str
+        section: str
+        pages: list = field(default_factory=list)
+        content: list = field(default_factory=list)
+        tables: list = field(default_factory=list)
+        images: list = field(default_factory=list)
+        metadata: dict = field(default_factory=dict)
+        extra: dict = field(default_factory=dict)
+        unreadable_image_refs: list = field(default_factory=list, repr=False)
+        image_format_reviews: list = field(default_factory=list, repr=False)
 
-    try:
-        with closing(audit_io.client.files.download(INPUT_DIR + "/" + name).contents) as f:
-            pdf = f.read()
-        with fitz.open(stream=pdf, filetype="pdf") as doc:
-            pdf_image_text(audit_chunk, doc[page_number - 1], fitz.Rect(bbox), ref, recognize_sample)
-        ocr_text = "\n".join(audit_chunk.content)
-        if audit_chunk.image_format_reviews:
-            status = "Image format rejected: " + audit_chunk.image_format_reviews[0]["reason"]
-        elif ocr_text:
-            status = "OCR returned readable text"
-            status += " | Exact text block in saved chunk: " + str(ocr_text in saved_chunk["content"])
-        elif "image" in captured:
-            status = "OCR returned no readable text"
+        def add(self, value):
+            value = words(value)
+            if value:
+                self.content.append(value)
+
+        def table(self, rows, **attributes):
+            rows = [list(row) for row in rows]
+            self.tables.append(dict(data=rows, **attributes))
+            if not rows:
+                return
+            # Preserve even single-row/headerless tables; don't assume every first row is a header.
+            header = [words(v) for v in rows[0]]
+            self.add(" | ".join(x for x in header if x))
+            for row in rows[1:]:
+                self.add(" | ".join(
+                    f"{header[i] if i < len(header) and header[i] else 'Column '+str(i+1)}: {words(v)}"
+                    for i, v in enumerate(row) if words(v)))
+
+        def wire(self):
+            if not self.content or not any(words(x) for x in self.content):
+                raise ValueError(f"No searchable text: {self.name} / {self.section} / {self.pages}")
+            record = dict(section=self.section, pages=self.pages, content=self.content,
+                          tables=self.tables, images=self.images,
+                          document_metadata={**self.metadata, "document_name": self.name}, **self.extra)
+            if self.image_format_reviews:
+                record["image_format_reviews"] = list(self.image_format_reviews)
+            return record
+
+    class ImageFormatRejected(ValueError):
+        """Only a specific input image is unsupported; never an OCR service outage."""
+
+    def normalized_ocr_image(blob):
+        """Decode actual raster bytes, validate dimensions, encode a bounded RGB PNG."""
+        from PIL import Image, ImageOps, UnidentifiedImageError
+        import warnings
+        if not blob:
+            raise ImageFormatRejected("empty image bytes")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(BytesIO(blob)) as image:
+                    if image.format in {"WMF", "EMF", "EPS", "PDF"}:
+                        raise ImageFormatRejected(f"{image.format} vector image requires a supported renderer")
+                    w, h = image.size
+                    if min(w, h) <= 0 or w*h > 50_000_000:
+                        raise ImageFormatRejected(f"image dimensions outside decode limit: {w}x{h}")
+                    if getattr(image, "n_frames", 1) != 1:
+                        raise ImageFormatRejected("multi-frame image requires manual review")
+                    image.load()  # Force decoding before submitting anything to OCR.
+                    image = ImageOps.exif_transpose(image)
+                    scale = min(1, 8192/max(image.size), math.sqrt(16_000_000/(image.width*image.height)))
+                    if scale < 1:
+                        image.thumbnail((max(1,int(image.width*scale)),max(1,int(image.height*scale))),
+                                        Image.Resampling.LANCZOS)
+                    rgba = image.convert("RGBA")
+                    rgb = Image.new("RGB", rgba.size, "white")
+                    rgb.paste(rgba, mask=rgba.getchannel("A"))
+                    out = BytesIO()
+                    rgb.save(out, format="PNG")
+                    return out.getvalue()
+        except ImageFormatRejected:
+            raise
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError,
+                Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+            raise ImageFormatRejected(f"invalid or unsupported image: {type(exc).__name__}: {exc}") from exc
+
+    def check_ocr_status(data):
+        errors = data.get("error_status")
+        if not errors:
+            return
+        # The parser may return per-page error objects. Do not swallow mixed or unknown failures.
+        if isinstance(errors,list) and all(
+                isinstance(e,dict) and isinstance(e.get("error_message"),str)
+                and e["error_message"].strip().casefold().startswith("unsupported file format:")
+                for e in errors):
+            raise ImageFormatRejected(f"parser rejected normalized image: {errors}")
+        raise RuntimeError(str(errors))
+
+    def image_text(chunk, ref, blob, recognize):
+        chunk.images.append(ref)
+        try:
+            text = words(recognize(blob))
+        except ImageFormatRejected as exc:
+            chunk.unreadable_image_refs.append(ref)
+            reason = str(exc)
+            chunk.image_format_reviews.append({"document_name":chunk.name,"reference":ref,"reason":reason})
+            print(f"WARNING: Image format rejected; manual review required: {chunk.name} / {ref}. "
+                  f"Reason: {reason}. Continuing with searchable document text.", flush=True)
+            return
+        except Exception as exc:
+            raise RuntimeError(f"OCR failed for {chunk.name} / {ref}: {exc}") from exc
+        if text:
+            chunk.add(text)
         else:
-            status = "Image region could not be rendered; OCR not attempted"
-    except Exception as exc:
-        ocr_text = ""
-        status = "Sample failed: " + str(exc)
+            chunk.unreadable_image_refs.append(ref)
+            print(f"WARNING: OCR returned no readable text for {chunk.name} / {ref}. "
+                  "Review the original region if it contains important information.", flush=True)
 
-    encoded = base64.b64encode(captured.get("image", b"")).decode("ascii")
-    image_html = (f'<img src="data:image/png;base64,{encoded}" style="max-width:100%;height:auto">'
-                  if encoded else "<p>Image unavailable</p>")
-    displayHTML(f"""
-    <h4>{html.escape(ref)}</h4>
-    <p>{html.escape(status)}</p>
-    <div style="display:flex;gap:16px;align-items:flex-start">
-      <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
-        <strong>Image submitted to OCR</strong><br>{image_html}
-      </div>
-      <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
-        <strong>Fresh OCR result for this image only</strong>
-        <pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:550px;overflow:auto">{html.escape(ocr_text or "(No OCR text)")}</pre>
-      </div>
-    </div>""")
+    def pdf_image_text(chunk, page, region, ref, recognize, stats=None):
+        """Render only the visible image area; OCR errors are not rendering errors."""
+        import pymupdf as fitz
+
+        def review(reason):
+            chunk.images.append(ref)
+            chunk.unreadable_image_refs.append(ref)
+            if stats is not None:
+                stats.pdf_render_skipped += 1
+            print(f"WARNING: PDF region not rendered; OCR not attempted: {ref}. "
+                  f"Reason: {reason}. Review the original region.", flush=True)
+
+        if not all(map(math.isfinite, region)) or region.is_empty or region.is_infinite:
+            return review("invalid source rectangle")
+        clip = (region * page.rotation_matrix) & page.rect
+        if clip.is_empty or not all(map(math.isfinite, clip)):
+            return review("region does not intersect this page")
+
+        # Bound the raster before allocating it, leaving room for outward pixel rounding.
+        w, h = clip.width, clip.height
+        dpi = min(200, int(72 * min(8190 / w, 8190 / h, 3998 / math.sqrt(w * h))))
+        if dpi < 1:
+            return review("area exceeds raster size limit even at 1 DPI")
+        reason = "empty or oversized raster"
+        for resolution in dict.fromkeys((dpi, max(1, dpi // 2))):
+            extent = (clip * fitz.Matrix(resolution / 72, resolution / 72)).irect
+            if not (0 < extent.width <= 8192 and 0 < extent.height <= 8192
+                    and extent.width * extent.height <= 16_000_000):
+                continue
+            pix = None
+            try:
+                pix = page.get_pixmap(clip=clip, dpi=resolution)
+                if not (0 < pix.width <= 8192 and 0 < pix.height <= 8192
+                        and pix.width * pix.height <= 16_000_000):
+                    continue
+                png = pix.tobytes("png")
+            except Exception as exc:
+                if "invalid bandwriter header dimensions/setup" not in str(exc).lower():
+                    raise RuntimeError(f"PDF render failed for {ref} at {resolution} DPI: {exc}") from exc
+                reason = f"{type(exc).__name__} at {resolution} DPI: {exc}"
+                continue
+            finally:
+                pix = None
+            if resolution < 200:
+                print(f"PDF region rendered at {resolution} DPI: {ref}", flush=True)
+            image_text(chunk, ref, png, recognize)
+            return
+        review(reason)
+
+    class TableText(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.parts=[]
+        def handle_data(self,data):
+            self.parts.append(data)
+        def handle_endtag(self,tag):
+            if tag in ("td","th"): self.parts.append(" | ")
+            if tag=="tr": self.parts.append("\n")
+
+    class DatabricksIO:
+        def __init__(self, client, spark, endpoint):
+            self.client,self.spark,self.endpoint=client,spark,endpoint
+
+        def ocr(self,blob):
+            from pyspark.sql import functions as F
+            blob = normalized_ocr_image(blob)
+            # Do not pass arbitrary document text into SQL.
+            raw=self.spark.createDataFrame([(bytearray(blob),)],"content binary").select(
+                F.expr("CAST(ai_parse_document(content) AS STRING)").alias("j")).first().j
+            data=json.loads(raw)
+            check_ocr_status(data)
+            items=[]
+            for e in data["document"]["elements"]:
+                value=words(e.get("content"))
+                if not value: continue
+                if e["type"]=="table":
+                    parser=TableText(); parser.feed(value); value="".join(parser.parts).strip()
+                if e["type"]!="figure": items.append(value)
+            return "\n".join(items)
+
+    def pdf_image_samples(payload):
+        seen = set()
+        for c in payload["chunks"]:
+            name = c["document_metadata"]["document_name"]
+            rel = PurePosixPath(name)
+            if rel.is_absolute() or ".." in rel.parts or rel.suffix.lower() != ".pdf":
+                continue
+            for ref in c.get("images", []):
+                if not isinstance(ref, str):
+                    continue
+                m = re.fullmatch(re.escape(name) + r"#page=(\d+)&bbox=(\([^()]+\))", ref)
+                if not m or ref in seen:
+                    continue
+                try:
+                    box = ast.literal_eval(m.group(2))
+                    if len(box) != 4 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in box):
+                        continue
+                except (ValueError, SyntaxError, TypeError, OverflowError):
+                    continue
+                seen.add(ref)
+                yield c, name, int(m.group(1)), box, ref
+
+    files = WorkspaceClient().files
+    with closing(files.download(JSON_PATH).contents) as f:
+        payload = json.load(f)
+    samples = list(pdf_image_samples(payload))
+    print(f"PDF image references available: {len(samples)}")
+
+    audit_io = DatabricksIO(WorkspaceClient(), spark, "databricks-bge-large-en")
+    sample_start = SAMPLE_OFFSET
+
+    for saved_chunk, name, page_number, bbox, ref in samples[sample_start:sample_start + 3]:
+        captured = {}
+        audit_chunk = Chunk(name, "OCR-only sample")
+
+        def recognize_sample(blob):
+            captured["image"] = blob
+            return audit_io.ocr(blob)
+
+        try:
+            with closing(audit_io.client.files.download(INPUT_DIR + "/" + name).contents) as f:
+                pdf = f.read()
+            with fitz.open(stream=pdf, filetype="pdf") as doc:
+                pdf_image_text(audit_chunk, doc[page_number - 1], fitz.Rect(bbox), ref, recognize_sample)
+            ocr_text = "\n".join(audit_chunk.content)
+            if audit_chunk.image_format_reviews:
+                status = "Image format rejected: " + audit_chunk.image_format_reviews[0]["reason"]
+            elif ocr_text:
+                status = "OCR returned readable text"
+                status += " | Exact text block in saved chunk: " + str(ocr_text in saved_chunk["content"])
+            elif "image" in captured:
+                status = "OCR returned no readable text"
+            else:
+                status = "Image region could not be rendered; OCR not attempted"
+        except Exception as exc:
+            ocr_text = ""
+            status = "Sample failed: " + str(exc)
+
+        encoded = base64.b64encode(captured.get("image", b"")).decode("ascii")
+        image_html = (f'<img src="data:image/png;base64,{encoded}" style="max-width:100%;height:auto">'
+                      if encoded else "<p>Image unavailable</p>")
+        displayHTML(f"""
+        <h4>{html.escape(ref)}</h4>
+        <p>{html.escape(status)}</p>
+        <div style="display:flex;gap:16px;align-items:flex-start">
+          <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
+            <strong>Image submitted to OCR</strong><br>{image_html}
+          </div>
+          <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
+            <strong>Fresh OCR result for this image only</strong>
+            <pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:550px;overflow:auto">{html.escape(ocr_text or "(No OCR text)")}</pre>
+          </div>
+        </div>""")
+
+run_ocr_audit()
 ```
-
