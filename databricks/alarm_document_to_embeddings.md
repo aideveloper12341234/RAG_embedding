@@ -808,3 +808,89 @@ for c in image_chunks[:5]:
     print("Content:", "\n".join(c["content"]))
 ```
 
+
+
+## Cell 5: View source image beside saved chunk content
+
+Run after Cell 4 (or independently). This previews up to three PDF image regions with their associated full saved content. The image is rendered directly from the original PDF at its recorded page and bounding box; no OCR or embedding requests and no writes are made. The right-hand panel contains the merged chunk content, not isolated OCR output. Compare the text visible in the image against the saved content. Change SAMPLE_OFFSET to inspect further examples.
+
+```python
+import ast
+import base64
+import html
+import json
+import math
+import re
+from contextlib import closing
+from pathlib import PurePosixPath
+import pymupdf as fitz
+from databricks.sdk import WorkspaceClient
+
+INPUT_DIR = "/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents"
+JSON_PATH = globals().get("RECOVERED_CHUNKS_PATH", "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output/chunks_pilot_001_recovered.json")
+SAMPLE_OFFSET = 0
+SAMPLE_COUNT = 3
+
+def pdf_image_samples(payload):
+    seen = set()
+    for c in payload["chunks"]:
+        name = c["document_metadata"]["document_name"]
+        rel = PurePosixPath(name)
+        if rel.is_absolute() or ".." in rel.parts or rel.suffix.lower() != ".pdf":
+            continue
+        for ref in c.get("images", []):
+            if not isinstance(ref, str):
+                continue
+            m = re.fullmatch(re.escape(name) + r"#page=(\d+)&bbox=(\([^()]+\))", ref)
+            if not m or ref in seen:
+                continue
+            try:
+                box = ast.literal_eval(m.group(2))
+                if len(box) != 4 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in box):
+                    continue
+            except (ValueError, SyntaxError, TypeError, OverflowError):
+                continue
+            seen.add(ref)
+            yield c, name, int(m.group(1)), box, ref
+
+def render_region(files, name, page_number, bbox):
+    with closing(files.download(INPUT_DIR + "/" + name).contents) as f:
+        pdf = f.read()
+    with fitz.open(stream=pdf, filetype="pdf") as doc:
+        if not 1 <= page_number <= len(doc):
+            raise ValueError("Invalid source page")
+        page = doc[page_number - 1]
+        clip = (fitz.Rect(bbox) * page.rotation_matrix) & page.rect
+        if clip.is_empty or clip.is_infinite or not all(map(math.isfinite, clip)):
+            raise ValueError("Invalid source image region")
+        scale = min(2.5, 1800 / max(clip.width, clip.height))
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
+        return base64.b64encode(pix.tobytes("png")).decode("ascii")
+
+files = WorkspaceClient().files
+with closing(files.download(JSON_PATH).contents) as f:
+    payload = json.load(f)
+samples = list(pdf_image_samples(payload))
+print(f"PDF image references available: {len(samples)}")
+for c, name, page_number, bbox, ref in samples[SAMPLE_OFFSET:SAMPLE_OFFSET + SAMPLE_COUNT]:
+    try:
+        encoded = render_region(files, name, page_number, bbox)
+    except Exception as exc:
+        print(f"Could not render {ref}: {exc}")
+        continue
+    content = html.escape("\n".join(c["content"]))
+    label = html.escape(ref)
+    displayHTML(f"""
+    <h4>{label}</h4>
+    <div style="display:flex;gap:16px;align-items:flex-start">
+      <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
+        <strong>Original PDF image region</strong><br>
+        <img src="data:image/png;base64,{encoded}" style="max-width:100%;height:auto;margin-top:8px">
+      </div>
+      <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
+        <strong>Saved chunk content (native + OCR text)</strong>
+        <pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:550px;overflow:auto">{content}</pre>
+      </div>
+    </div>""")
+```
+
