@@ -784,3 +784,27 @@ def recover_chunks(files):
 RECOVERED_CHUNKS_PATH = recover_chunks(WorkspaceClient().files)
 ```
 
+
+
+## Cell 4: Inspect image-containing chunks
+
+Run this cell after Cell 3. It reads the recovered JSON only. OCR text is merged into content alongside native text; compare the displayed content with the referenced source images to verify OCR quality. A populated image reference alone is not evidence that OCR produced text.
+
+```python
+import json
+from contextlib import closing
+from databricks.sdk import WorkspaceClient
+
+path = globals().get("RECOVERED_CHUNKS_PATH", "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output/chunks_pilot_001_recovered.json")
+with closing(WorkspaceClient().files.download(path).contents) as f:
+    data = json.load(f)
+
+image_chunks = [c for c in data["chunks"] if c.get("images")]
+print("Image-containing chunks:", len(image_chunks))
+
+for c in image_chunks[:5]:
+    print("\nDocument:", c["document_metadata"]["document_name"])
+    print("Images:", c["images"])
+    print("Content:", "\n".join(c["content"]))
+```
+
