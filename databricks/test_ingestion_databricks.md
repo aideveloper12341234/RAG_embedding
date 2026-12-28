@@ -167,3 +167,138 @@ The second run should report `published: 0` and unchanged documents. A previous 
 assert main(["--sync-only"]) == 0
 ```
 
+## Alternative: scratch-only ingestion test without Vector Search
+
+Use these cells instead of Cells 4–8 while the production manifest and index are unavailable. They use the imported refactored reader, OCR, token-bound chunker and BGE embedding service on up to three approved pilot documents. They save only to new, uniquely named scratch Gold resources using the proven SQL CTAS method. This is not the production incremental job or an access-controlled retrieval dataset. Confirm the scratch table/volume is restricted to approved pilot users; never index these test outputs. No existing Bronze/Gold tables are modified.
+
+### Scratch Cell A — Select a small sample from the existing Bronze file state
+
+```python
+from pyspark.sql import functions as F
+from databricks.sdk import WorkspaceClient
+
+client = WorkspaceClient()
+bronze_root = "/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents"
+tracking_table = "wholesale_ingest_dev.bronze_sharepoint_monarchv1.sharepoint_file_state"
+sample_limit = 3
+max_bytes = 10 * 1024 * 1024
+
+sample = (
+    spark.table(tracking_table)
+    .filter(F.col("is_active") == True)
+    .withColumn("path", F.regexp_replace("bronze_path", "^dbfs:", ""))
+    .filter(F.col("path").startswith(bronze_root + "/"))
+    .filter(F.lower("path").rlike(r"\.(pdf|docx|xlsx|xlsm|pptx)$"))
+    .filter(F.col("size_bytes").between(1, max_bytes))
+    .select("source_key", "path", "sha256", "size_bytes")
+    .orderBy("size_bytes", "path")
+    .limit(sample_limit)
+    .collect()
+)
+print("Selected documents:", len(sample))
+assert sample, "No approved sample files matched the Bronze path"
+```
+
+### Scratch Cell B — Run the imported extraction, OCR, chunking and embedding classes
+
+This invokes the same live managed OCR and BGE services as the ingestion pipeline. Run only for the approved test sample.
+
+```python
+from contextlib import closing
+import hashlib
+import posixpath
+import json
+from ingestion.readers.document_reader import DocumentReader
+from ingestion.ocr.managed_ocr import ManagedOCR
+from ingestion.chunking.token_budget import TokenBudget
+from ingestion.chunking.contracts import chunk_text, digest
+from ingestion.embeddings.service import EmbeddingService
+
+reader = DocumentReader(ManagedOCR(spark, enabled=True).extract)
+embedder = EmbeddingService(client, "databricks-bge-large-en", 1024, 100)
+scratch_rows = []
+scratch_errors = []
+for row in sample:
+    try:
+        path = row.path
+        assert path.startswith(bronze_root + "/") and posixpath.normpath(path) == path
+        response = client.files.download(path)
+        with closing(response.contents) as stream:
+            data = stream.read(max_bytes + 1)
+        assert 0 < len(data) <= max_bytes
+        if row.sha256:
+            assert hashlib.sha256(data).hexdigest() == row.sha256.lower(), "Source hash mismatch"
+        original_chunks = reader.read(path[len(bronze_root) + 1:], data)
+        chunks = [
+            segment
+            for i, chunk in enumerate(original_chunks)
+            for segment in TokenBudget.split(chunk, chunk_text(chunk), i)
+        ]
+        texts = [chunk_text(chunk) for chunk in chunks]
+        vectors = embedder.embed(texts)
+        assert len(chunks) == len(vectors)
+        doc_rows = []
+        for i, (chunk, vector) in enumerate(zip(chunks, vectors)):
+            doc_rows.append((
+                digest([path, i]), path, i,
+                json.dumps(chunk, ensure_ascii=False, allow_nan=False),
+                vector,
+            ))
+        scratch_rows.extend(doc_rows)
+        print("Processed document:", len(chunks), "chunks")
+    except Exception as exc:
+        scratch_errors.append(type(exc).__name__)
+        print("Document failed:", type(exc).__name__)
+
+print("Chunks and embeddings ready:", len(scratch_rows))
+print("Failed documents:", len(scratch_errors))
+assert scratch_rows, "No chunks generated"
+assert not scratch_errors, "Fix the sample errors before publishing test output"
+```
+
+### Scratch Cell C — Save chunks JSON and embeddings in a new scratch Gold table
+
+Run only if scratch storage has been approved and restricted. These are test artifacts, not production Gold or a Vector Search index. This creates new uniquely named resources, never overwrites an earlier run.
+
+```python
+from uuid import uuid4
+from io import BytesIO
+
+assert scratch_rows and not scratch_errors, "Complete Scratch Cell B first"
+run_id = uuid4().hex[:12]
+scratch_dir = f"/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/refactored_test_{run_id}"
+scratch_json = scratch_dir + "/chunks.json"
+scratch_table = f"wholesale_gold_rag_dev.rag_solution.scratch_refactored_ingestion_{run_id}"
+
+client.files.create_directory(scratch_dir)
+payload = json.dumps({"chunks": [json.loads(row[3]) for row in scratch_rows]}, ensure_ascii=False).encode("utf-8")
+client.files.upload(scratch_json, BytesIO(payload), overwrite=False)
+with closing(client.files.download(scratch_json).contents) as stream:
+    assert stream.read() == payload, "Scratch JSON readback mismatch"
+
+df = spark.createDataFrame(
+    scratch_rows,
+    "chunk_id string, source_path string, chunk_number long, chunk_json string, embedding array<float>"
+)
+view = f"scratch_refactored_{run_id}"
+df.createOrReplaceTempView(view)
+try:
+    spark.sql(f"CREATE TABLE {scratch_table} USING DELTA AS SELECT * FROM {view}")
+finally:
+    spark.catalog.dropTempView(view)
+
+saved = spark.table(scratch_table)
+saved.selectExpr(
+    "count(*) AS chunk_count",
+    "count(DISTINCT chunk_id) AS unique_chunks",
+    "min(size(embedding)) AS min_dimension",
+    "max(size(embedding)) AS max_dimension"
+).show()
+assert saved.count() == len(scratch_rows)
+print("PASS - scratch chunks and embeddings saved")
+print("Gold JSON:", scratch_json)
+print("Gold Delta table:", scratch_table)
+```
+
+No Vector Search endpoint or production manifest is required for these scratch component tests. They do not verify the real incremental ledger, ACL filtering, or index synchronization.
+
