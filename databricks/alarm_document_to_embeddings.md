@@ -1391,3 +1391,106 @@ def recover_gold_embeddings(spark, client):
 recover_gold_embeddings(spark, WorkspaceClient())
 ```
 
+
+
+## Cell 10: Validate Vector Search synchronization and query the recovered Gold table
+
+Run first with ENDPOINT_NAME empty to validate the 6,160 source rows and list existing Vector Search endpoints (read-only). Enter an approved existing STANDARD endpoint name and rerun to create a separate triggered Delta Sync scratch index. Creating an index and its initial sync may incur costs; only run that step with workspace approval. This enables change data feed only on the recovered scratch source if needed. It does not create an endpoint, overwrite an index, regenerate embeddings, or change the production table. The search test uses a stored vector directly. References: [Azure Databricks AI Search setup](https://learn.microsoft.com/en-us/azure/databricks/ai-search/create-ai-search) and [Databricks SDK Vector Search indexes](https://databricks-sdk-py.readthedocs.io/en/stable/workspace/vectorsearch/vector_search_indexes.html).
+
+```python
+import time
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import NotFound
+from databricks.sdk.service.vectorsearch import (
+    DeltaSyncVectorIndexSpecRequest, EmbeddingVectorColumn,
+    PipelineType, VectorIndexType
+)
+from pyspark.sql import functions as F
+
+SOURCE_TABLE = "wholesale_gold_rag_dev.rag_solution.scratch_embedded_chunks_pilot_001_recovered"
+INDEX_NAME = "wholesale_gold_rag_dev.rag_solution.scratch_embedded_chunks_pilot_001_recovered_idx"
+ENDPOINT_NAME = ""  # Fill in one approved existing ONLINE STANDARD endpoint after discovery.
+
+def test_vector_search(spark, client):
+    source = spark.table(SOURCE_TABLE)
+    stats = source.agg(F.count("*"), F.countDistinct("chunk_number"), F.count("embedding"),
+                       F.min(F.size("embedding")), F.max(F.size("embedding"))).first()
+    count, distinct, vectors, min_dim, max_dim = stats
+    if not (count == distinct == vectors == 6160 and min_dim == max_dim and min_dim > 0):
+        raise ValueError(f"Unexpected Gold table counts/dimensions: {tuple(stats)}")
+    print(f"Gold table verified: {count} chunks, {min_dim}-dimension embeddings")
+
+    endpoints = list(client.vector_search_endpoints.list_endpoints())
+    print("Existing Vector Search endpoints:")
+    for endpoint in endpoints:
+        print(endpoint.name, endpoint.endpoint_type, endpoint.endpoint_status.state if endpoint.endpoint_status else "Unknown")
+    if not ENDPOINT_NAME:
+        print("Read-only check complete. Set ENDPOINT_NAME to an approved ONLINE STANDARD endpoint and rerun to test sync.")
+        return
+    selected = next((e for e in endpoints if e.name == ENDPOINT_NAME), None)
+    if selected is None:
+        raise ValueError("Selected endpoint was not found; no endpoint was created.")
+    def enum_value(value):
+        return getattr(value, "value", value)
+    if enum_value(selected.endpoint_type) != "STANDARD" or not selected.endpoint_status or enum_value(selected.endpoint_status.state) != "ONLINE":
+        raise ValueError("Select an ONLINE STANDARD endpoint for this test.")
+
+    try:
+        idx = client.vector_search_indexes.get_index(INDEX_NAME)
+    except NotFound:
+        # Only the fixed recovered scratch table may be altered by this diagnostic.
+        spark.sql(f"ALTER TABLE {SOURCE_TABLE} SET TBLPROPERTIES (delta.enableChangeDataFeed = true)").collect()
+        idx = client.vector_search_indexes.create_index(
+            name=INDEX_NAME,
+            endpoint_name=ENDPOINT_NAME,
+            primary_key="chunk_number",
+            index_type=VectorIndexType.DELTA_SYNC,
+            delta_sync_index_spec=DeltaSyncVectorIndexSpecRequest(
+                source_table=SOURCE_TABLE,
+                pipeline_type=PipelineType.TRIGGERED,
+                embedding_vector_columns=[EmbeddingVectorColumn(name="embedding", embedding_dimension=int(min_dim))]
+            )
+        )
+        print("Created scratch Delta Sync index:", INDEX_NAME)
+    else:
+        spec = idx.delta_sync_index_spec
+        if (idx.endpoint_name != ENDPOINT_NAME or idx.primary_key != "chunk_number" or not spec
+            or spec.source_table != SOURCE_TABLE or enum_value(spec.pipeline_type) != "TRIGGERED"
+            or [(v.name, v.embedding_dimension) for v in (spec.embedding_vector_columns or [])] != [("embedding", int(min_dim))]):
+            raise ValueError("Existing index does not match the expected scratch configuration.")
+        print("Reusing matching scratch index:", INDEX_NAME)
+
+    # Creation starts the initial sync. A later rerun checks the same index; never creates another.
+    deadline = time.monotonic() + 300
+    while True:
+        idx = client.vector_search_indexes.get_index(INDEX_NAME)
+        status = idx.status
+        state = enum_value(getattr(status, "detailed_state", None))
+        indexed_count = getattr(status, "indexed_row_count", None)
+        print(f"Index state: {state}, ready: {getattr(status, 'ready', None)}, indexed: {indexed_count}/{count}", flush=True)
+        if "FAILED" in str(state).upper() or getattr(status, "failed_status", None):
+            raise RuntimeError(f"Index sync failed: {getattr(status, 'message', state)}")
+        if status and status.ready and indexed_count == count:
+            break
+        if time.monotonic() >= deadline:
+            print("Initial sync is still pending. Rerun this cell later using the same endpoint; it will reuse the index.")
+            return
+        time.sleep(15)
+
+    sample = source.select("chunk_number", "embedding").orderBy("chunk_number").first()
+    response = client.vector_search_indexes.query_index(
+        index_name=INDEX_NAME,
+        columns=["chunk_number", "chunk_json"],
+        query_vector=list(sample.embedding),
+        num_results=5
+    )
+    results = response.result.data_array if response.result else None
+    if not results:
+        raise RuntimeError("Index is ready but returned no search results.")
+    print(f"PASS: {indexed_count} indexed chunks; vector query returned {len(results)} results.")
+    print("Query chunk:", sample.chunk_number)
+    print("Returned chunk IDs:", [row[0] for row in results])
+
+test_vector_search(spark, WorkspaceClient())
+```
+
