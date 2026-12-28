@@ -894,3 +894,68 @@ for c, name, page_number, bbox, ref in samples[SAMPLE_OFFSET:SAMPLE_OFFSET + SAM
     </div>""")
 ```
 
+
+
+## Cell 6: Compare individual images with OCR-only text
+
+Run after Cells 1 and 5 have defined their functions in the same Python session (Cell 1 may have failed at the Delta write). Do not rerun Cell 1 merely for this diagnostic. This cell uses the same original PDF crop/rendering method and Databricks OCR implementation as ingestion for up to three selected image regions. It makes at most three managed OCR requests, which may incur usage charges; run only with workspace approval. No embeddings are generated, and no JSON or Delta tables are modified. The result is a fresh OCR-only reading, not historical per-image OCR provenance, which was not retained separately in the recovered JSON.
+
+```python
+import base64
+import html
+from contextlib import closing
+import pymupdf as fitz
+from databricks.sdk import WorkspaceClient
+
+if not all(k in globals() for k in ("DatabricksIO", "pdf_image_text", "Chunk", "samples", "INPUT_DIR")):
+    raise RuntimeError("Run Cell 5 and ensure Cell 1 definitions are available in this session.")
+if not globals().get("ALLOW_MANAGED_OCR", False):
+    raise RuntimeError("Managed OCR is not enabled for this notebook.")
+
+audit_io = DatabricksIO(WorkspaceClient(), spark, "databricks-bge-large-en")
+sample_start = globals().get("SAMPLE_OFFSET", 0)
+
+for saved_chunk, name, page_number, bbox, ref in samples[sample_start:sample_start + 3]:
+    captured = {}
+    audit_chunk = Chunk(name, "OCR-only sample")
+
+    def recognize_sample(blob):
+        captured["image"] = blob
+        return audit_io.ocr(blob)
+
+    try:
+        with closing(audit_io.client.files.download(INPUT_DIR + "/" + name).contents) as f:
+            pdf = f.read()
+        with fitz.open(stream=pdf, filetype="pdf") as doc:
+            pdf_image_text(audit_chunk, doc[page_number - 1], fitz.Rect(bbox), ref, recognize_sample)
+        ocr_text = "\n".join(audit_chunk.content)
+        if audit_chunk.image_format_reviews:
+            status = "Image format rejected: " + audit_chunk.image_format_reviews[0]["reason"]
+        elif ocr_text:
+            status = "OCR returned readable text"
+            status += " | Exact text block in saved chunk: " + str(ocr_text in saved_chunk["content"])
+        elif "image" in captured:
+            status = "OCR returned no readable text"
+        else:
+            status = "Image region could not be rendered; OCR not attempted"
+    except Exception as exc:
+        ocr_text = ""
+        status = "Sample failed: " + str(exc)
+
+    encoded = base64.b64encode(captured.get("image", b"")).decode("ascii")
+    image_html = (f'<img src="data:image/png;base64,{encoded}" style="max-width:100%;height:auto">'
+                  if encoded else "<p>Image unavailable</p>")
+    displayHTML(f"""
+    <h4>{html.escape(ref)}</h4>
+    <p>{html.escape(status)}</p>
+    <div style="display:flex;gap:16px;align-items:flex-start">
+      <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
+        <strong>Image submitted to OCR</strong><br>{image_html}
+      </div>
+      <div style="width:50%;min-width:0;border:1px solid #bfc8d2;padding:10px;box-sizing:border-box">
+        <strong>Fresh OCR result for this image only</strong>
+        <pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:550px;overflow:auto">{html.escape(ocr_text or "(No OCR text)")}</pre>
+      </div>
+    </div>""")
+```
+
