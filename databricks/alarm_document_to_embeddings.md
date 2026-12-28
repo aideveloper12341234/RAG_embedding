@@ -1189,3 +1189,18 @@ def run_ocr_audit():
 
 run_ocr_audit()
 ```
+
+
+## Cell 7: Verify Gold Delta SQL table creation
+
+This standalone diagnostic creates a one-row scratch Delta table using SQL, avoiding the unsupported errorifexists DataFrame write mode. It does not modify existing tables, chunks or embeddings. The randomly named scratch test table is retained so its contents can be inspected.
+
+```python
+from uuid import uuid4
+
+table = f"wholesale_gold_rag_dev.rag_solution.scratch_write_test_{uuid4().hex[:8]}"
+spark.sql(f"CREATE TABLE {table} USING DELTA AS SELECT 1 AS test_id")
+print("Scratch table:", table)
+display(spark.table(table))
+```
+
