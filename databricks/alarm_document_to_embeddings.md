@@ -739,3 +739,48 @@ else:
     else:
         print("Run aborted or incomplete; no verified image embedding count.")
 ```
+
+## Cell 3: Recover saved chunks after a Delta table write failure
+
+Run only this cell after the `errorifexists` failure. It reads the already saved scratch JSON and copies it into the original `chunk_data/output/` directory. It does not repeat OCR or embeddings or write any Delta table. If the original `chunks.json` already exists, use a separate recovered file; do not replace the reference dataset. Inspect the recovered chunks and review image-format warnings before downstream use.
+
+```python
+import json
+from contextlib import closing
+from io import BytesIO
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import NotFound
+
+SOURCE = "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/pilot_001/chunks.json"
+OUTPUT_DIR = "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output"
+
+def recover_chunks(files):
+    with closing(files.download(SOURCE).contents) as source:
+        raw = source.read()
+    payload = json.loads(raw)
+    chunks = payload.get("chunks")
+    if not isinstance(chunks, list) or not chunks:
+        raise ValueError("Scratch JSON contains no chunks")
+    if any(not isinstance(c, dict) or not isinstance(c.get("content"), list)
+           or not any(isinstance(t, str) and t.strip() for t in c["content"])
+           for c in chunks):
+        raise ValueError("Scratch JSON has a chunk without searchable content")
+    target = OUTPUT_DIR + "/chunks.json"
+    try:
+        files.get_metadata(target)
+    except NotFound:
+        pass
+    else:
+        target = OUTPUT_DIR + "/chunks_pilot_001_recovered.json"
+    files.create_directory(OUTPUT_DIR)
+    files.upload(target, BytesIO(raw), overwrite=False)
+    with closing(files.download(target).contents) as saved:
+        if saved.read() != raw:
+            raise IOError("Recovered JSON readback mismatch")
+    print(f"Saved {len(chunks)} chunks to {target}")
+    print(f"Image-format reviews: {len(payload.get('image_format_reviews', []))}")
+    return target
+
+RECOVERED_CHUNKS_PATH = recover_chunks(WorkspaceClient().files)
+```
+
