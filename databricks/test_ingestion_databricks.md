@@ -46,6 +46,8 @@ client = WorkspaceClient()
 tracking_table = "wholesale_ingest_dev.bronze_sharepoint_monarchv1.sharepoint_file_state"
 spark.sql(f"DESCRIBE TABLE {tracking_table}").show(100, truncate=False)
 
+spark.table(tracking_table).groupBy("incremental_status", "is_active").count().show(truncate=False)
+
 required = {"document_id", "source_version", "path", "acl_json", "arrival_status", "confirmed_deleted"}
 actual = set(spark.table(tracking_table).columns)
 missing = sorted(required - actual)
@@ -61,7 +63,7 @@ if not endpoints:
     print("No visible Vector Search endpoints. Full ingestion requires an approved endpoint.")
 ```
 
-Stop here and share the output. This cell does not create or modify anything. Reuse the existing table only if its columns and authoritative access/version/deletion semantics match; otherwise use an approved compatibility view. Do not supply an invented endpoint.
+Confirmed on 29 Dec: 237 UNCHANGED and 1 CHANGED active records (238 total). The existing table has source_key, drive_id, item_id, bronze_path, sha256, last_modified, incremental_status and is_active. Reuse those through an approved compatibility view; the table does not expose acl_json. Confirm stable identity, landed-version and confirmed-deletion semantics with the upstream owner; do not infer deletion from is_active alone. Do not supply an invented endpoint.
 
 
 ## Cell 4 — Set the runtime environment and validate configuration
@@ -87,12 +89,30 @@ os.environ.update({
     "MAX_DOCUMENT_BYTES": "104857600",
 })
 
-assert main(["--check-config"]) == 0, "Fix configuration before proceeding"
-
+ready_for_ingestion = False
 required = {"document_id", "source_version", "path", "acl_json", "arrival_status", "confirmed_deleted"}
-manifest = spark.table(os.environ["BRONZE_MANIFEST_TABLE"])
-assert required.issubset(manifest.columns), f"Manifest missing columns: {required - set(manifest.columns)}"
-print("Bronze manifest schema available.")
+manifest_name = os.environ["BRONZE_MANIFEST_TABLE"]
+endpoint_name = os.environ["VECTOR_SEARCH_ENDPOINT"]
+
+if endpoint_name.startswith("<"):
+    print("STOP: supply the approved existing ONLINE STANDARD Vector Search endpoint.")
+elif not any(
+    e.name == endpoint_name
+    and getattr(e.endpoint_type, "value", e.endpoint_type) == "STANDARD"
+    and e.endpoint_status
+    and getattr(e.endpoint_status.state, "value", e.endpoint_status.state) == "ONLINE"
+    for e in client.vector_search_endpoints.list_endpoints()
+):
+    print("STOP: the configured endpoint is not a visible ONLINE STANDARD endpoint.")
+elif not spark.catalog.tableExists(manifest_name):
+    print("STOP: the approved compatible Bronze manifest/view is not available:", manifest_name)
+else:
+    missing = required - set(spark.table(manifest_name).columns)
+    if missing:
+        print("STOP: missing manifest columns:", sorted(missing))
+    else:
+        ready_for_ingestion = main(["--check-config"]) == 0
+        print("Configuration ready:", ready_for_ingestion)
 ```
 
 Stop if the manifest or approved endpoint is missing. The upstream engineer owns the manifest and infrastructure engineer owns endpoint/index provisioning. Do not fabricate ACLs or fallback to production resources.
@@ -105,7 +125,7 @@ Run this cell only if the Gold and ingestion-state tables have not been created.
 from ingestion.config import Config
 from ingestion.run import build_pipeline
 
-assert main(["--check-config"]) == 0
+assert ready_for_ingestion, "Complete Cell 4 first"
 build_pipeline(Config.from_env(), spark=spark, client=client, initialize_tables=True)
 print("Gold and ingestion-state tables initialized.")
 ```
@@ -115,6 +135,7 @@ print("Gold and ingestion-state tables initialized.")
 Run once the approved manifest, tables, OCR usage and matching Vector Search index are ready. This is the same entrypoint as `python ingestion/run.py`.
 
 ```python
+assert ready_for_ingestion, "Complete Cell 4 first"
 client.vector_search_indexes.get_index(os.environ["VECTOR_SEARCH_INDEX"])
 status = main([])
 assert status == 0, f"Ingestion reported failure (exit code {status}); inspect logs"
