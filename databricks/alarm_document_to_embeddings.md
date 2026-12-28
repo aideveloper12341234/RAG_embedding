@@ -384,6 +384,35 @@ class TableText(HTMLParser):
         if tag in ("td","th"): self.parts.append(" | ")
         if tag=="tr": self.parts.append("\n")
 
+def create_gold_delta(spark, rows, table):
+    # Use SQL CTAS: this Serverless workspace supports CREATE TABLE, not errorifexists.
+    from uuid import uuid4
+    if not re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*\.scratch_\w+", table):
+        raise ValueError("Expected catalog.schema.scratch_<new_run>")
+    if not rows:
+        raise ValueError("Refusing empty Delta write")
+    if spark.catalog.tableExists(table):
+        raise FileExistsError(table)
+    quoted_table = ".".join(f"{chr(96)}{part}{chr(96)}" for part in table.split("."))
+    view = "alarm_delta_input_" + uuid4().hex
+    frame = spark.createDataFrame(rows, "chunk_number long, chunk_json string, embedding array<float>")
+    frame.createOrReplaceTempView(view)
+    try:
+        # No REPLACE and no IF NOT EXISTS: a collision must fail, never overwrite or append.
+        spark.sql(f"CREATE TABLE {quoted_table} USING DELTA AS SELECT chunk_number, chunk_json, embedding FROM {view}").collect()
+    finally:
+        spark.catalog.dropTempView(view)
+    from pyspark.sql import functions as F
+    snap = spark.table(table)
+    result = snap.agg(F.count("*"), F.countDistinct("chunk_number"), F.count("embedding"),
+                      F.min(F.size("embedding")), F.max(F.size("embedding"))).first()
+    n = len(rows)
+    d = len(rows[0][2])
+    if tuple(result) != (n,n,n,d,d):
+        raise RuntimeError("Reject scratch table: persisted parity failed")
+    return n
+
+
 class DatabricksIO:
     def __init__(self, client, spark, endpoint):
         self.client,self.spark,self.endpoint=client,spark,endpoint
@@ -431,15 +460,7 @@ class DatabricksIO:
         self.client.files.upload(json_path,BytesIO(encoded),overwrite=False)
         with closing(self.client.files.download(json_path).contents) as f:
             if f.read()!=encoded: raise IOError("JSON readback mismatch; no Delta write")
-        frame=self.spark.createDataFrame(rows,"chunk_number long, chunk_json string, embedding array<float>")
-        frame.write.format("delta").mode("errorifexists").saveAsTable(table)
-        from pyspark.sql import functions as F
-        snap=self.spark.table(table)
-        result=snap.agg(F.count("*"),F.countDistinct("chunk_number"),F.count("embedding"),
-                        F.min(F.size("embedding")),F.max(F.size("embedding"))).first()
-        n=len(payload["chunks"]); d=len(rows[0][2])
-        if tuple(result)!=(n,n,n,d,d): raise RuntimeError("Reject scratch outputs: persisted parity failed")
-        return n
+        return create_gold_delta(self.spark, rows, table)
 
 # --- Per-run OCR accounting (not persisted) ---
 @dataclass
@@ -479,8 +500,10 @@ class OcrRun:
 
 # --- Run configuration and entry point ---
 INPUT="/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents"
-JSON_OUT="/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/pilot_001/chunks.json"
-TABLE_OUT="wholesale_gold_rag_dev.rag_solution.scratch_embedded_chunks_pilot_001"
+from uuid import uuid4
+RUN_ID="pilot_" + uuid4().hex[:12]
+JSON_OUT=f"/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/{RUN_ID}/chunks.json"
+TABLE_OUT=f"wholesale_gold_rag_dev.rag_solution.scratch_embedded_chunks_{RUN_ID}"
 RUN=True
 RUN_OFFLINE_CHECKS=False
 ALLOW_MANAGED_OCR=True
@@ -1202,5 +1225,169 @@ table = f"wholesale_gold_rag_dev.rag_solution.scratch_write_test_{uuid4().hex[:8
 spark.sql(f"CREATE TABLE {table} USING DELTA AS SELECT 1 AS test_id")
 print("Scratch table:", table)
 display(spark.table(table))
+```
+
+
+## Cell 8: Validate the corrected Delta writer with the actual output schema
+
+Standalone, one synthetic row only. This checks the same DataFrame-to-temporary-view-to-Delta SQL path and typed columns used by the corrected ingestion code. It makes no OCR or embedding calls. A newly named scratch table is retained for inspection.
+
+```python
+import json
+import re
+from uuid import uuid4
+
+def create_gold_delta(spark, rows, table):
+    # Use SQL CTAS: this Serverless workspace supports CREATE TABLE, not errorifexists.
+    from uuid import uuid4
+    if not re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*\.scratch_\w+", table):
+        raise ValueError("Expected catalog.schema.scratch_<new_run>")
+    if not rows:
+        raise ValueError("Refusing empty Delta write")
+    if spark.catalog.tableExists(table):
+        raise FileExistsError(table)
+    quoted_table = ".".join(f"{chr(96)}{part}{chr(96)}" for part in table.split("."))
+    view = "alarm_delta_input_" + uuid4().hex
+    frame = spark.createDataFrame(rows, "chunk_number long, chunk_json string, embedding array<float>")
+    frame.createOrReplaceTempView(view)
+    try:
+        # No REPLACE and no IF NOT EXISTS: a collision must fail, never overwrite or append.
+        spark.sql(f"CREATE TABLE {quoted_table} USING DELTA AS SELECT chunk_number, chunk_json, embedding FROM {view}").collect()
+    finally:
+        spark.catalog.dropTempView(view)
+    from pyspark.sql import functions as F
+    snap = spark.table(table)
+    result = snap.agg(F.count("*"), F.countDistinct("chunk_number"), F.count("embedding"),
+                      F.min(F.size("embedding")), F.max(F.size("embedding"))).first()
+    n = len(rows)
+    d = len(rows[0][2])
+    if tuple(result) != (n,n,n,d,d):
+        raise RuntimeError("Reject scratch table: persisted parity failed")
+    return n
+
+test_table = f"wholesale_gold_rag_dev.rag_solution.scratch_delta_schema_test_{uuid4().hex[:8]}"
+test_rows = [(0, json.dumps({"content":["Test chunk"]}), [0.25, 0.5, 0.75])]
+assert create_gold_delta(spark, test_rows, test_table) == 1
+print("PASS - Gold Delta table created with the actual chunk and embedding schema:", test_table)
+spark.table(test_table).printSchema()
+display(spark.table(test_table))
+```
+
+
+## Cell 9: Recover Gold Delta table from the saved 6,160 chunks (no OCR rerun)
+
+Run only after Cell 8 succeeds and managed embedding usage is approved. The prior run saved chunks but not embedding vectors, so embeddings must be regenerated using the same endpoint. Progress is checkpointed in scratch files after every 100 vectors; rerunning resumes from validated checkpoints. All output names remain under scratch. No existing Gold table is replaced or appended to. Review the three image-format issues separately before production promotion.
+
+```python
+import hashlib
+import json
+import math
+import re
+from contextlib import closing
+from io import BytesIO
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import NotFound
+
+SOURCE_JSON = "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output/chunks_pilot_001_recovered.json"
+TARGET_TABLE = "wholesale_gold_rag_dev.rag_solution.scratch_embedded_chunks_pilot_001_recovered"
+ENDPOINT = "databricks-bge-large-en"
+EXPECTED_CHUNKS = 6160
+BATCH_SIZE = 100
+
+def create_gold_delta(spark, rows, table):
+    # Use SQL CTAS: this Serverless workspace supports CREATE TABLE, not errorifexists.
+    from uuid import uuid4
+    if not re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*\.scratch_\w+", table):
+        raise ValueError("Expected catalog.schema.scratch_<new_run>")
+    if not rows:
+        raise ValueError("Refusing empty Delta write")
+    if spark.catalog.tableExists(table):
+        raise FileExistsError(table)
+    quoted_table = ".".join(f"{chr(96)}{part}{chr(96)}" for part in table.split("."))
+    view = "alarm_delta_input_" + uuid4().hex
+    frame = spark.createDataFrame(rows, "chunk_number long, chunk_json string, embedding array<float>")
+    frame.createOrReplaceTempView(view)
+    try:
+        # No REPLACE and no IF NOT EXISTS: a collision must fail, never overwrite or append.
+        spark.sql(f"CREATE TABLE {quoted_table} USING DELTA AS SELECT chunk_number, chunk_json, embedding FROM {view}").collect()
+    finally:
+        spark.catalog.dropTempView(view)
+    from pyspark.sql import functions as F
+    snap = spark.table(table)
+    result = snap.agg(F.count("*"), F.countDistinct("chunk_number"), F.count("embedding"),
+                      F.min(F.size("embedding")), F.max(F.size("embedding"))).first()
+    n = len(rows)
+    d = len(rows[0][2])
+    if tuple(result) != (n,n,n,d,d):
+        raise RuntimeError("Reject scratch table: persisted parity failed")
+    return n
+
+def recover_gold_embeddings(spark, client):
+    if spark.catalog.tableExists(TARGET_TABLE):
+        raise FileExistsError(f"{TARGET_TABLE} already exists; inspect it before any further write.")
+    with closing(client.files.download(SOURCE_JSON).contents) as f:
+        raw = f.read()
+    source_hash = hashlib.sha256(raw).hexdigest()
+    payload = json.loads(raw)
+    chunks = payload.get("chunks")
+    if not isinstance(chunks, list) or len(chunks) != EXPECTED_CHUNKS:
+        raise ValueError(f"Expected {EXPECTED_CHUNKS} recovered chunks; refusing a partial input.")
+    if any(not isinstance(c, dict) or not isinstance(c.get("content"), list)
+           or not all(isinstance(t, str) for t in c["content"])
+           or not any(t.strip() for t in c["content"]) for c in chunks):
+        raise ValueError("Invalid or empty searchable chunk content")
+
+    checkpoint_dir = ("/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/scratch/"
+                      f"pilot_001_vectors_{source_hash[:16]}")
+    client.files.create_directory(checkpoint_dir)
+    rows = []
+    dimension = None
+    def validated_vector(vector):
+        nonlocal dimension
+        vec = [float(v) for v in vector]
+        if not vec or not all(math.isfinite(v) and abs(v) <= 3.4028234e38 for v in vec):
+            raise ValueError("Invalid or empty float32 vector")
+        if not any(vec) or (dimension is not None and len(vec) != dimension):
+            raise ValueError("Zero vector or inconsistent dimension")
+        dimension = len(vec)
+        return vec
+
+    for start in range(0, len(chunks), BATCH_SIZE):
+        stop = min(start + BATCH_SIZE, len(chunks))
+        checkpoint = f"{checkpoint_dir}/vectors_{start:05d}_{stop:05d}.json"
+        try:
+            with closing(client.files.download(checkpoint).contents) as saved:
+                record = json.load(saved)
+        except NotFound:
+            vectors = []
+            for i in range(start, stop):
+                text = "\n".join(chunks[i]["content"])
+                response = client.serving_endpoints.query(name=ENDPOINT, input=text)
+                if not response.data or len(response.data) != 1:
+                    raise ValueError(f"Expected one embedding result for chunk {i}")
+                vectors.append(validated_vector(response.data[0].embedding))
+            record = dict(source_hash=source_hash, endpoint=ENDPOINT, start=start, stop=stop, vectors=vectors)
+            encoded = json.dumps(record, allow_nan=False).encode()
+            client.files.upload(checkpoint, BytesIO(encoded), overwrite=False)
+            with closing(client.files.download(checkpoint).contents) as saved:
+                if saved.read() != encoded:
+                    raise IOError(f"Checkpoint readback mismatch: {checkpoint}")
+        else:
+            if (record.get("source_hash"), record.get("endpoint"), record.get("start"), record.get("stop")) != (source_hash, ENDPOINT, start, stop):
+                raise ValueError(f"Checkpoint metadata mismatch: {checkpoint}")
+            vectors = record.get("vectors")
+            if not isinstance(vectors, list) or len(vectors) != stop - start:
+                raise ValueError(f"Checkpoint vector count mismatch: {checkpoint}")
+            vectors = [validated_vector(v) for v in vectors]
+
+        rows.extend((i, json.dumps(chunks[i], ensure_ascii=False), vectors[i-start]) for i in range(start, stop))
+        print(f"Embeddings ready: {stop}/{len(chunks)}", flush=True)
+
+    if len(rows) != len(chunks):
+        raise RuntimeError("Refusing partial Gold table")
+    count = create_gold_delta(spark, rows, TARGET_TABLE)
+    print(f"PASS - {count} chunks and embeddings persisted to {TARGET_TABLE}")
+
+recover_gold_embeddings(spark, WorkspaceClient())
 ```
 
